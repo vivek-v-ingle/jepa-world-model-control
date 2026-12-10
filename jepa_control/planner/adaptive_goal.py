@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 class ReferenceEpisodeLoader:
-    """Loads reference demonstration frames from an HDF5 episode."""
+    """Loads reference demonstration frames from an HDF5 episode or MP4 video file."""
 
     def __init__(
         self,
@@ -21,20 +21,36 @@ class ReferenceEpisodeLoader:
         self.frame_skip = max(1, data_fps // target_fps)
         self.current_idx = 0
 
-        with h5py.File(self.h5_path, "r") as f:
-            if image_key not in f:
-                # Try common fallback keys
-                fallbacks = [
-                    "observations/images/camera_front",
-                    "observations/images/right_shoulder_rgb",
-                    "observations/images/front_rgb",
-                ]
-                for key in fallbacks:
-                    if key in f:
-                        self.image_key = key
-                        break
-            self.images = np.asarray(f[self.image_key])
+        # Support direct MP4 / AVI / MOV video files
+        if self.h5_path.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
+            import cv2
+            cap = cv2.VideoCapture(self.h5_path)
+            frames = []
+            while cap.isOpened():
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
+                # Convert BGR to RGB
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frames.append(frame_rgb)
+            cap.release()
+            self.images = np.array(frames)
             self.length = len(self.images)
+        else:
+            with h5py.File(self.h5_path, "r") as f:
+                if image_key not in f:
+                    # Try common fallback keys
+                    fallbacks = [
+                        "observations/images/camera_front",
+                        "observations/images/right_shoulder_rgb",
+                        "observations/images/front_rgb",
+                    ]
+                    for key in fallbacks:
+                        if key in f:
+                            self.image_key = key
+                            break
+                self.images = np.asarray(f[self.image_key])
+                self.length = len(self.images)
 
         if self.length <= 1:
             raise ValueError(f"Reference episode {h5_path} too short: len={self.length}")

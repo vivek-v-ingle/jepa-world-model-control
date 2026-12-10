@@ -163,6 +163,8 @@ class JEPAPolicyRunner:
         current_robot_pose: np.ndarray,
         ref_curr_rgb: np.ndarray,
         ref_target_rgb: np.ndarray,
+        retarget_goal: bool = False,
+        **kwargs,
     ) -> Tuple[np.ndarray, torch.Tensor, float, bool, str]:
         """
         Executes a single step of perception, goal inference, and CEM planning.

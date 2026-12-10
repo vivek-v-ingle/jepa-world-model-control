@@ -27,7 +27,18 @@ logger = logging.getLogger("PolicyExecution")
 
 def main():
     parser = argparse.ArgumentParser(description="JEPA Policy Execution on Fairino FR10 (Live/Mock + ZED/USB)")
-    parser.add_argument("--model", type=str, default="dino_wm", choices=["dino_wm", "vjepa"], help="World model backbone (dino_wm: Meta FAIR DINO-WM DROID, vjepa: V-JEPA 2.1 Dreamer AC)")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="dino_wm",
+        choices=["dino_wm", "jepa_wm", "vjepa2_ac", "vjepa"],
+        help=(
+            "World model backbone (dino_wm: Meta FAIR DINO-WM DROID, "
+            "jepa_wm: Meta FAIR JEPA-WM DINOv3+AdaLN DROID, "
+            "vjepa2_ac: Meta FAIR V-JEPA-2-AC ViT-G DROID, "
+            "vjepa: local V-JEPA 2.1 Dreamer AC)"
+        ),
+    )
     parser.add_argument("--config", type=str, default=str(ROOT / "config" / "deploy_config.yaml"), help="Config YAML path")
     parser.add_argument("--robot_config", type=str, default=str(ROOT / "config" / "fairino_robot.yaml"), help="Robot config path")
     parser.add_argument("--max_steps", type=int, default=30, help="Number of policy steps to execute")
@@ -66,9 +77,15 @@ def main():
         else:
             config.setdefault("dino_wm", {})["nominal_bottle_patch"] = "auto"
 
-    if args.model == "dino_wm":
+    if args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"]:
+        variant_map = {
+            "dino_wm": "dino_wm_droid",
+            "jepa_wm": "jepa_wm_droid",
+            "vjepa2_ac": "vjepa2_ac_droid",
+        }
+        config.setdefault("dino_wm", {})["model_variant"] = variant_map[args.model]
         runner = DinoWMRunner(config)
-        logger.info("Meta FAIR DINO-WM DROID model, CEM planner, and Latent Patch Attention initialized.")
+        logger.info(f"Meta FAIR {args.model.upper()} DROID model, CEM planner, and Latent Patch Attention initialized.")
     else:
         runner = JEPAPolicyRunner(config)
         logger.info("V-JEPA 2.1 Dreamer AC models and CEM planner initialized.")
@@ -290,7 +307,7 @@ def main():
         future_ref = all_demo_imgs[ref_target_idx]
 
         # Step JEPA Policy
-        retarget_flag = not args.no_retarget if args.model == "dino_wm" else False
+        retarget_flag = not args.no_retarget if args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"] else False
         action_7d, goal_latent, dist, advance, reason = runner.step(
             current_obs_rgb=obs_frame,
             current_robot_pose=current_pose,
@@ -444,9 +461,10 @@ def main():
 
         # Coordinate frame alignment between camera/DROID model and Fairino base
         dino_cfg = config.get("dino_wm", {})
-        invert_dx = args.invert_dx or (args.model == "dino_wm" and dino_cfg.get("invert_dx", False))
-        invert_dy = args.invert_dy or (args.model == "dino_wm" and dino_cfg.get("invert_dy", False))
-        invert_dz = args.invert_dz or (args.model == "dino_wm" and dino_cfg.get("invert_dz", False))
+        is_jepa_wms_model = args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"]
+        invert_dx = args.invert_dx or (is_jepa_wms_model and dino_cfg.get("invert_dx", False))
+        invert_dy = args.invert_dy or (is_jepa_wms_model and dino_cfg.get("invert_dy", False))
+        invert_dz = args.invert_dz or (is_jepa_wms_model and dino_cfg.get("invert_dz", False))
 
         if invert_dx:
             action_7d[0] = -action_7d[0]

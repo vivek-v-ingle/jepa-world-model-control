@@ -59,7 +59,9 @@ class DinoLatentPatchAttention:
         bg = z_sq[12, 9]
         bg_norm = F.normalize(bg.unsqueeze(0), dim=-1)
 
-        flat = z_sq.view(self.num_patches, self.embed_dim)
+        dim = z_sq.shape[-1]
+        self.embed_dim = dim
+        flat = z_sq.view(self.num_patches, dim)
         flat_norm = F.normalize(flat, dim=-1)
 
         # High difference indicates foreground object on the table
@@ -84,14 +86,16 @@ class DinoLatentPatchAttention:
     ):
         """
         Extracts reference semantic tokens from the reference demonstration latent.
-        z_ref: [1, 1, 1, 16, 16, 384] or [16, 16, 384]
+        z_ref: [1, 1, 1, 16, 16, D] or [16, 16, D]
         """
         if z_ref.ndim == 6:
-            z_ref = z_ref[0, 0, 0]  # [16, 16, 384]
+            z_ref = z_ref[0, 0, 0]  # [16, 16, D]
         elif z_ref.ndim == 4:
             z_ref = z_ref[0]
 
         self.ref_latent = z_ref.clone()
+        dim = z_ref.shape[-1]
+        self.embed_dim = dim
         target_coords = nominal_coords or self.nominal_patch
 
         if target_coords == "auto" or target_coords == ("a", "u", "t", "o") or target_coords is None:
@@ -108,14 +112,14 @@ class DinoLatentPatchAttention:
 
         # Extract bottle token at designated patch
         r, c = coords
-        ref_flat = z_ref.view(self.num_patches, self.embed_dim)
+        ref_flat = z_ref.view(self.num_patches, dim)
         if self.use_centering:
             ref_flat = ref_flat - ref_flat.mean(dim=0, keepdim=True)
         ref_norm = F.normalize(ref_flat, dim=-1)
         self.ref_bottle_token = ref_norm[r * self.grid_size + c].clone()
 
         logger.info(
-            f"DINOv2 Reference Initialized: Bottle token at (r={r}, c={c}) in 16x16 grid | "
+            f"DINOv2 Reference Initialized: Bottle token at (r={r}, c={c}) in 16x16 grid (dim={dim}) | "
             f"Norm: {torch.norm(self.ref_bottle_token).item():.4f}"
         )
 
@@ -136,7 +140,9 @@ class DinoLatentPatchAttention:
         else:
             z_curr_sq = z_curr
 
-        curr_flat = z_curr_sq.view(self.num_patches, self.embed_dim)
+        dim = z_curr_sq.shape[-1]
+        self.embed_dim = dim
+        curr_flat = z_curr_sq.view(self.num_patches, dim)
         if self.use_centering:
             curr_flat = curr_flat - curr_flat.mean(dim=0, keepdim=True)
         curr_norm = F.normalize(curr_flat, dim=-1)
