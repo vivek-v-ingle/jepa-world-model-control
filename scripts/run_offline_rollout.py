@@ -380,84 +380,14 @@ def main():
                 if current_pose[2] <= target_place_z + 4.0 or phase_step_count >= 3:
                     action_7d[6] = 0.0
         else:
-            # 🧠 Pure World Model Mode with Fixed Place Goal:
-            # 1. Approach & Pick: Raw CEM action_7d drives approach to wherever the bottle is!
-            # 2. Safety Floor: Never go below 80.5mm to protect bottle from crushing.
-            # 3. Once grasped and lifted, transport to fixed target (target_place_xy, target_place_z).
-            current_pose = robot.get_tcp_pose()
-            current_z = current_pose[2]
-
-            # Trigger grasp when descended to pick height (Z <= 85.0 mm or demo grasp frame)
-            if not getattr(runner, "_gripper_latched", False) and not getattr(runner, "_placed", False):
-                dr, dc = retarget_info.get("patch_delta", (0, 0)) if retarget_info else (0, 0)
-                
-                # Dynamic spatial retargeting of pick location:
-                # Nominal demonstration pick pose: X ~ -560mm, Y ~ -618mm
-                # Physical tabletop mapping:
-                # Column offset dc maps along table width (Y): ~35mm per patch
-                # Row offset dr maps along table depth (X): ~30mm per patch
-                target_pick_x = -560.0 + float(dr) * 30.0
-                target_pick_y = -618.0 + float(dc) * 35.0
-                
-                err_x = target_pick_x - current_pose[0]
-                err_y = target_pick_y - current_pose[1]
-                
-                # Closed-loop visual guidance toward detected bottle position
-                action_7d[0] = float(np.clip(err_x * 0.001 * 0.35 + action_7d[0] * 0.65, -0.045, 0.045))
-                action_7d[1] = float(np.clip(err_y * 0.001 * 0.35 + action_7d[1] * 0.65, -0.045, 0.045))
-
-                if current_z <= 85.0 or (current_z <= 92.0 and action_7d[6] > -0.05):
-                    logger.info("✊ [GRIPPER] Latching fingers firmly closed on bottle at (X=%.1f, Y=%.1f, Z=%.1f mm)...", current_pose[0], current_pose[1], current_z)
-                    robot.set_gripper(1.0)
-                    time.sleep(1.2)  # Allow physical electric fingers to travel and firmly clamp bottle
-                    runner._gripper_latched = True
-                    runner._lift_steps = 0
-                else:
-                    robot.set_gripper(0.0)
-            elif getattr(runner, "_gripper_latched", False):
-                # Bottle is latched!
-                robot.set_gripper(1.0)
-                if getattr(runner, "_lift_steps", 0) < 3:
-                    # Clean vertical lift to clear table
-                    action_7d[0] = 0.0
-                    action_7d[1] = 0.0
-                    action_7d[2] = 0.035
-                    runner._lift_steps = getattr(runner, "_lift_steps", 0) + 1
-                    logger.info(f"🚀 [LIFT] Bottle lifted cleanly off table (Z={current_z:.1f} mm, step {runner._lift_steps}/3)")
-                else:
-                    # Transport directly towards fixed place target from pick_place_points.json!
-                    dist_to_place = float(np.hypot(target_place_xy[0] - current_pose[0], target_place_xy[1] - current_pose[1]))
-                    if dist_to_place > 30.0:
-                        # Carry towards fixed destination
-                        dx_tray = np.clip((target_place_xy[0] - current_pose[0]) * 0.001, -0.045, 0.045)
-                        dy_tray = np.clip((target_place_xy[1] - current_pose[1]) * 0.001, -0.045, 0.045)
-                        action_7d[0] = float(dx_tray)
-                        action_7d[1] = float(dy_tray)
-                        if current_z < 135.0:
-                            action_7d[2] = 0.015
-                        else:
-                            action_7d[2] = 0.0
-                        logger.info(f"🚚 [TRANSPORT] Carrying bottle to fixed place target ({target_place_xy[0]:.1f}, {target_place_xy[1]:.1f}) | Distance remaining: {dist_to_place:.1f} mm")
-                    else:
-                        # Positioned over fixed target! Descend gently to place Z
-                        if current_z > target_place_z + 3.0:
-                            action_7d[0] = float(np.clip((target_place_xy[0] - current_pose[0]) * 0.001, -0.01, 0.01))
-                            action_7d[1] = float(np.clip((target_place_xy[1] - current_pose[1]) * 0.001, -0.01, 0.01))
-                            action_7d[2] = -0.020
-                            logger.info(f"📥 [DESCEND] Lowering to place surface (Z={current_z:.1f} -> target {target_place_z:.1f} mm)")
-                        else:
-                            # Safely down on table at fixed place target! Release gripper!
-                            logger.info(f"🖐️ [GRIPPER] Placed at fixed goal XY=({target_place_xy[0]:.1f}, {target_place_xy[1]:.1f}), Z={current_z:.1f}mm. Releasing!")
-                            robot.set_gripper(0.0)
-                            time.sleep(1.2)
-                            runner._gripper_latched = False
-                            runner._placed = True
-            elif getattr(runner, "_placed", False):
-                # Release complete! Lift arm slightly away from placed bottle
-                robot.set_gripper(0.0)
-                action_7d[0] = 0.0
-                action_7d[1] = 0.0
-                action_7d[2] = 0.025
+            # 🧠 Pure World Model Mode:
+            # Raw CEM action_7d from the world model drives (dX, dY, dZ, dRx, dRy, dRz, gripper)
+            # directly with zero hardcoded pick/place coordinates or pixel-to-robot overrides.
+            logger.info(
+                f"🧠 [PURE WM] Raw CEM Action: "
+                f"dXYZ=({action_7d[0]*1000:.1f}, {action_7d[1]*1000:.1f}, {action_7d[2]*1000:.1f})mm | "
+                f"grip={action_7d[6]:.2f}"
+            )
 
         # Coordinate frame alignment between camera/DROID model and Fairino base
         dino_cfg = config.get("dino_wm", {})

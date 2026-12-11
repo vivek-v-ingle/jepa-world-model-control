@@ -131,21 +131,43 @@ python scripts/test_fairino_dry_run.py --live --ip 192.168.57.2
 
 #### B. Run Visual Imitation with Live GUI on Monitor:
 ```bash
+# Optional: use offline external-drive weights bundle (dino_wm, jepa_wm, vjepa2_ac)
+source "/media/fr10/Seagate Backup Plus Drive/Vivek/Files for University lab/jepa_lab_bundle/use_bundle_env.sh"
+
+# Benchmark any of the 3 Meta FAIR DROID world models (dino_wm | jepa_wm | vjepa2_ac)
+# Use side_bottle_demo.h5 when the ZED 2 is mounted in side-view
 python scripts/run_offline_rollout.py \
-  --config config/deploy_config.yaml \
+  --model dino_wm \
+  --config config/deploy_config_fast.yaml \
+  --ref_episode data/reference/side_bottle_demo.h5 \
   --live \
   --camera zed \
-  --visualize
+  --visualize \
+  --speed 35 \
+  --max_steps 30
 ```
 
-#### C. Run Visual Imitation Headlessly (Over SSH with Video Logging):
+#### C. Run Visual Imitation Headlessly (Over SSH with Video & JSON Logging):
 ```bash
 python scripts/run_offline_rollout.py \
-  --config config/deploy_config.yaml \
+  --model jepa_wm \
+  --config config/deploy_config_fast.yaml \
+  --ref_episode data/reference/side_bottle_demo.h5 \
   --live \
   --camera zed \
-  --save_video rollout_experiment_01.mp4
+  --log_json artifacts/benchmark_dec2026/jepa_wm.json \
+  --save_video artifacts/benchmark_dec2026/jepa_wm.mp4
 ```
+
+#### D. Supported World Models (`--model`) & Dec 2026 Live FR10 Benchmark
+Benchmarked on Fairino FR10 + ZED 2 (`config/deploy_config_fast.yaml`, `cem_steps=3, samples=32, rollout=2`, `30` steps) on branch `jepa_comparision_dec2026`:
+
+| Model (`--model`) | Architecture | Total Time (Side-View) | Mean 1-Step Pred Error ($\|\hat{z}-z\|_1$) | Pure-WM Pred Error (`--pure_wm`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `dino_wm` | Meta FAIR `dino_wm_droid` (DINOv2 ViT-S/14, 224×224, 6L ViT) | 1m 08s | `1.189450` | `1.110468` (1m 01s) |
+| `jepa_wm` | Meta FAIR `jepa_wm_droid` (DINOv3 ViT-L/16 via `timm`, 256×256, 12L AdaLN) | 3m 20s | **`0.162171`** | **`0.165059`** (1m 56s) |
+| `vjepa2_ac` | Meta FAIR `vjepa2_ac_droid` (V-JEPA 2 ViT-G/16 1B, 256×256, 24L AC) | 3m 09s | `0.553948` | `0.541844` (2m 51s) |
+| `vjepa` | Local V-JEPA 2.1 Dreamer AC | — | — | — |
 
 ---
 
