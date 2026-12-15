@@ -57,6 +57,9 @@ def main():
     parser.add_argument("--log_json", type=str, default=None, help="Save rollout trajectory and prediction errors to JSON")
     parser.add_argument("--ref_episode", "--ref_h5", type=str, default=None, dest="ref_episode", help="Path to reference demonstration HDF5 file (overrides config)")
     parser.add_argument("--pure_wm", action="store_true", help="Pure World Model control: no OpenCV grounding, no pick_place_points.json, and no Cartesian phase overrides")
+    parser.add_argument("--loop", action="store_true", help="Continuously run pick-and-place cycles in a closed loop until Ctrl+C")
+    parser.add_argument("--loop_delay", type=float, default=3.5, help="Seconds to pause at HOME between cycles in --loop mode")
+    parser.add_argument("--max_cycles", type=int, default=0, help="Max cycles in --loop mode (0 = unlimited until Ctrl+C)")
     args = parser.parse_args()
 
     # 1. Load Configurations
@@ -122,380 +125,432 @@ def main():
     )
     logger.info(f"Loaded source demonstration: {ref_h5} ({ref_loader.length} frames)")
 
-    # 6.5 Visual Object Grounding for Dynamic Screwdriver Positioning
-    grounded_target_xy = None
-    if not args.pure_wm and not args.no_grounding and camera is not None and args.live:
-        logger.info("=" * 60)
-        logger.info("🔍 Performing Visual Object Grounding for Screwdriver...")
-        logger.info("=" * 60)
-        curr_tcp = robot.get_tcp_pose()
-        if curr_tcp[2] < 250.0 and curr_tcp[1] < -500.0:
-            logger.info("🔭 Elevating arm to Z=300mm for unobstructed overhead camera grounding...")
-            elev_target = curr_tcp.copy()
-            elev_target[2] = 300.0
-            robot._move_linear(elev_target, speed=speed, timeout_sec=3.0)
-            time.sleep(0.5)
-
-        ret, init_obs = camera.read()
-        if ret and init_obs is not None:
-            if args.rotate_camera != 0:
-                import cv2
-                if args.rotate_camera == 180:
-                    init_obs = cv2.rotate(init_obs, cv2.ROTATE_180)
-                elif args.rotate_camera == 90:
-                    init_obs = cv2.rotate(init_obs, cv2.ROTATE_90_CLOCKWISE)
-                elif args.rotate_camera == 270:
-                    init_obs = cv2.rotate(init_obs, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-            curr_tcp = robot.get_tcp_pose()
-            grounded_pose, det_coords = compute_grounded_pick_pose(init_obs)
-            if det_coords is not None:
-                grounded_target_xy = (float(grounded_pose[0]), float(grounded_pose[1]))
-                dist_xy = float(np.hypot(grounded_pose[0] - curr_tcp[0], grounded_pose[1] - curr_tcp[1]))
-                logger.info(
-                    f"🎯 [GROUNDING] Target detected at image pixel ({det_coords[0]:.1f}, {det_coords[1]:.1f}) -> "
-                    f"Grounded Approach Waypoint: X={grounded_pose[0]:.1f}, Y={grounded_pose[1]:.1f}, Z={grounded_pose[2]:.1f} mm "
-                    f"(Offset from current: {dist_xy:.1f} mm)"
-                )
-                if dist_xy > 20.0:
-                    logger.info("🚀 [GROUNDING] Repositioning arm directly above live target location...")
-                    align_target = np.array(
-                        [grounded_pose[0], grounded_pose[1], max(curr_tcp[2], 120.0), curr_tcp[3], curr_tcp[4], grounded_pose[5]],
-                        dtype=np.float32,
-                    )
-                    robot._move_linear(align_target, speed=speed, timeout_sec=12.0)
-                    curr_tcp = robot.get_tcp_pose()
-                    logger.info(f"✅ [GROUNDING] Arm aligned above target. Current TCP Pose: {[round(float(x), 2) for x in curr_tcp]}")
-
-    # 7. Execute Policy Steps with Staged Milestones
-    all_demo_imgs = ref_loader.images
-    total_demo_frames = len(all_demo_imgs)
-    l1_threshold = config.get("planner", {}).get("l1_threshold", 0.70)
-
-    current_phase = 1
-    phase_step_count = 0
-    phase_names = {
-        1: "APPROACH & DESCEND TO OBJECT",
-        2: "GRASP TARGET OBJECT",
-        3: "LIFT OBJECT FROM TABLE",
-        4: "TRANSPORT TO TRAY",
-        5: "PLACE & RELEASE IN TRAY",
-        6: "COMPLETED",
-    }
-
-    ref_curr_idx = 0
-    ref_target_idx = min(30, total_demo_frames - 1)
-
-    # Dynamic target coordinates (loads user's saved points if present)
-    target_pick_xy = (-245.69, -899.88)
-    target_pick_z = 80.91
-    target_pick_pose = np.array([-245.69, -899.88, 80.91, -178.83, -3.37, 81.05], dtype=np.float32)
-    target_place_xy = (-947.8, -233.1)
-    target_place_z = 83.30
-    target_lift_z = 140.0
-
+    all_telemetry = []
+    cycle_idx = 0
+    home_pose = np.array([-673.08, -424.72, 174.42, 179.90, 0.86, -1.87], dtype=np.float32)
     points_path = Path("/home/fr10/fr10_ws/src/Initial commands for fairino/pick_place_points.json")
     if points_path.exists():
         try:
-            import json
-            pts = json.loads(points_path.read_text(encoding="utf-8"))
-            if "pick" in pts and not args.pure_wm:
-                target_pick_xy = (float(pts["pick"][0]), float(pts["pick"][1]))
-                target_pick_z = float(pts["pick"][2])
-                target_pick_pose = np.array(pts["pick"][:6], dtype=np.float32)
-            if "place" in pts:
-                target_place_xy = (float(pts["place"][0]), float(pts["place"][1]))
-                target_place_z = float(pts["place"][2])
-            app_z = float(pts.get("approach_z_mm", 60.0))
-            target_lift_z = max(target_lift_z, target_place_z + app_z)
-            logger.info(f"📍 Fixed Goal Loaded ({points_path.name}): Place XY=({target_place_xy[0]:.1f}, {target_place_xy[1]:.1f}), Place Z={target_place_z:.1f}mm | Safe Z Floor >= 80.5mm")
-        except Exception as exc:
-            logger.warning(f"Could not read pick_place_points.json: {exc}")
+            import json as _json
+            _pts = _json.loads(points_path.read_text(encoding="utf-8"))
+            if "home" in _pts:
+                home_pose = np.array(_pts["home"][:6], dtype=np.float32)
+        except Exception:
+            pass
 
-    if args.pure_wm:
-        logger.info("🧠 [PURE WORLD MODEL MODE] Dynamic Pick: World model CEM drives approach to bottle wherever it is. Fixed Goal: Transporting to designated place target.")
+    try:
+      while True:
+        cycle_idx += 1
+        if args.loop:
+            logger.info("\n" + "#" * 60)
+            logger.info(f"🔁 [CLOSED-LOOP] Starting Pick-and-Place Cycle #{cycle_idx}")
+            logger.info("#" * 60)
+            if hasattr(runner, "step_count"):
+                runner.step_count = 0
+            if hasattr(runner, "last_predicted_latent"):
+                runner.last_predicted_latent = None
+            if hasattr(runner, "last_prediction_error"):
+                runner.last_prediction_error = None
 
-    # Ensure robot is at Pre-Approach height above bottle if starting from Home/table center (hybrid mode only)
-    if not args.pure_wm:
-        init_tcp = robot.get_tcp_pose()
-        dist_init_to_pick = float(np.hypot(init_tcp[0] - target_pick_xy[0], init_tcp[1] - target_pick_xy[1]))
-        if dist_init_to_pick > 100.0:
-            logger.info(f"📍 Robot is at ({init_tcp[0]:.1f}, {init_tcp[1]:.1f}, {init_tcp[2]:.1f}) — {dist_init_to_pick:.1f}mm away from bottle pick pose.")
-            logger.info(f"🚀 Moving to Pre-Approach above Bottle: X={target_pick_xy[0]:.1f}, Y={target_pick_xy[1]:.1f}, Z={target_lift_z:.1f}mm, Rz={target_pick_pose[5]:.1f}°...")
-            pre_approach = np.array(
-                [target_pick_xy[0], target_pick_xy[1], max(init_tcp[2], target_lift_z), target_pick_pose[3], target_pick_pose[4], target_pick_pose[5]],
-                dtype=np.float32,
-            )
-            robot._move_linear(pre_approach, speed=min(speed, 25.0), timeout_sec=18.0)
-            time.sleep(0.5)
+        # 6.5 Visual Object Grounding for Dynamic Target Positioning
+        grounded_target_xy = None
+        if not args.pure_wm and not args.no_grounding and camera is not None and args.live:
+            logger.info("=" * 60)
+            logger.info("🔍 Performing Visual Object Grounding for Screwdriver...")
+            logger.info("=" * 60)
+            curr_tcp = robot.get_tcp_pose()
+            if curr_tcp[2] < 250.0 and curr_tcp[1] < -500.0:
+                logger.info("🔭 Elevating arm to Z=300mm for unobstructed overhead camera grounding...")
+                elev_target = curr_tcp.copy()
+                elev_target[2] = 300.0
+                robot._move_linear(elev_target, speed=speed, timeout_sec=3.0)
+                time.sleep(0.5)
 
-    rollout_telemetry = []
-    for step in range(args.max_steps):
-        phase_label = phase_names.get(current_phase, "COMPLETED")
-        logger.info(f"\n" + "=" * 55)
-        logger.info(f"Policy Step {step + 1}/{args.max_steps} | Phase {current_phase}/5: {phase_label}")
-        logger.info("=" * 55)
+            ret, init_obs = camera.read()
+            if ret and init_obs is not None:
+                if args.rotate_camera != 0:
+                    import cv2
+                    if args.rotate_camera == 180:
+                        init_obs = cv2.rotate(init_obs, cv2.ROTATE_180)
+                    elif args.rotate_camera == 90:
+                        init_obs = cv2.rotate(init_obs, cv2.ROTATE_90_CLOCKWISE)
+                    elif args.rotate_camera == 270:
+                        init_obs = cv2.rotate(init_obs, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
-        if current_phase > 5:
-            logger.info("🎉 All 5 Pick-and-Place phases completed successfully!")
-            break
+                curr_tcp = robot.get_tcp_pose()
+                grounded_pose, det_coords = compute_grounded_pick_pose(init_obs)
+                if det_coords is not None:
+                    grounded_target_xy = (float(grounded_pose[0]), float(grounded_pose[1]))
+                    dist_xy = float(np.hypot(grounded_pose[0] - curr_tcp[0], grounded_pose[1] - curr_tcp[1]))
+                    logger.info(
+                        f"🎯 [GROUNDING] Target detected at image pixel ({det_coords[0]:.1f}, {det_coords[1]:.1f}) -> "
+                        f"Grounded Approach Waypoint: X={grounded_pose[0]:.1f}, Y={grounded_pose[1]:.1f}, Z={grounded_pose[2]:.1f} mm "
+                        f"(Offset from current: {dist_xy:.1f} mm)"
+                    )
+                    if dist_xy > 20.0:
+                        logger.info("🚀 [GROUNDING] Repositioning arm directly above live target location...")
+                        align_target = np.array(
+                            [grounded_pose[0], grounded_pose[1], max(curr_tcp[2], 120.0), curr_tcp[3], curr_tcp[4], grounded_pose[5]],
+                            dtype=np.float32,
+                        )
+                        robot._move_linear(align_target, speed=speed, timeout_sec=12.0)
+                        curr_tcp = robot.get_tcp_pose()
+                        logger.info(f"✅ [GROUNDING] Arm aligned above target. Current TCP Pose: {[round(float(x), 2) for x in curr_tcp]}")
 
-        # Acquire observation
-        if camera is not None:
-            ret, obs_frame = camera.read()
-            if not ret or obs_frame is None:
-                logger.warning("Failed to grab camera frame. Reusing previous frame.")
-                obs_frame = all_demo_imgs[ref_curr_idx].copy()
-            elif args.rotate_camera != 0:
-                import cv2
-                if args.rotate_camera == 180:
-                    obs_frame = cv2.rotate(obs_frame, cv2.ROTATE_180)
-                elif args.rotate_camera == 90:
-                    obs_frame = cv2.rotate(obs_frame, cv2.ROTATE_90_CLOCKWISE)
-                elif args.rotate_camera == 270:
-                    obs_frame = cv2.rotate(obs_frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        else:
-            obs_frame = all_demo_imgs[ref_curr_idx].copy()
+        # 7. Execute Policy Steps with Staged Milestones
+        all_demo_imgs = ref_loader.images
+        total_demo_frames = len(all_demo_imgs)
+        l1_threshold = config.get("planner", {}).get("l1_threshold", 0.70)
 
-        current_pose = robot.get_tcp_pose()
+        current_phase = 1
+        phase_step_count = 0
+        phase_names = {
+            1: "APPROACH & DESCEND TO OBJECT",
+            2: "GRASP TARGET OBJECT",
+            3: "LIFT OBJECT FROM TABLE",
+            4: "TRANSPORT TO TRAY",
+            5: "PLACE & RELEASE IN TRAY",
+            6: "COMPLETED",
+        }
 
-        # Update reference demonstration pair based on active milestone phase
+        ref_curr_idx = 0
+        ref_target_idx = min(30, total_demo_frames - 1)
+
+        # Dynamic target coordinates (loads user's saved points if present)
+        target_pick_xy = (-245.69, -899.88)
+        target_pick_z = 80.91
+        target_pick_pose = np.array([-245.69, -899.88, 80.91, -178.83, -3.37, 81.05], dtype=np.float32)
+        target_place_xy = (-947.8, -233.1)
+        target_place_z = 83.30
+        target_lift_z = 140.0
+
+        points_path = Path("/home/fr10/fr10_ws/src/Initial commands for fairino/pick_place_points.json")
+        if points_path.exists():
+            try:
+                import json
+                pts = json.loads(points_path.read_text(encoding="utf-8"))
+                if "pick" in pts and not args.pure_wm:
+                    if grounded_target_xy is not None:
+                        target_pick_xy = grounded_target_xy
+                        logger.info(f"🎯 Using live grounded pick XY: ({target_pick_xy[0]:.1f}, {target_pick_xy[1]:.1f}) mm")
+                    else:
+                        target_pick_xy = (float(pts["pick"][0]), float(pts["pick"][1]))
+                    target_pick_z = float(pts["pick"][2])
+                    target_pick_pose = np.array(pts["pick"][:6], dtype=np.float32)
+                    if grounded_target_xy is not None:
+                        target_pick_pose[0] = grounded_target_xy[0]
+                        target_pick_pose[1] = grounded_target_xy[1]
+                if "place" in pts:
+                    target_place_xy = (float(pts["place"][0]), float(pts["place"][1]))
+                    target_place_z = float(pts["place"][2])
+                app_z = float(pts.get("approach_z_mm", 60.0))
+                target_lift_z = max(target_lift_z, target_place_z + app_z)
+                logger.info(f"📍 Fixed Goal Loaded ({points_path.name}): Place XY=({target_place_xy[0]:.1f}, {target_place_xy[1]:.1f}), Place Z={target_place_z:.1f}mm | Safe Z Floor >= 80.5mm")
+            except Exception as exc:
+                logger.warning(f"Could not read pick_place_points.json: {exc}")
+
         if args.pure_wm:
-            # Pure World Model Mode: Advance subgoals along demonstration trajectory
-            frac = (step + 1) / float(args.max_steps)
-            ref_target_idx = min(int(frac * total_demo_frames), total_demo_frames - 1)
-            ref_curr_idx = max(0, ref_target_idx - max(1, int(0.08 * total_demo_frames)))
-        elif total_demo_frames <= 400:
-            # 361-frame episode (e.g. bottle pick and place)
-            if current_phase == 1:
-                ref_curr_idx = min(int(phase_step_count * 5), int(0.20 * total_demo_frames))
-                ref_target_idx = int(0.25 * total_demo_frames)
-            elif current_phase == 2:
-                ref_curr_idx = int(0.25 * total_demo_frames)
-                ref_target_idx = int(0.33 * total_demo_frames)
-            elif current_phase == 3:
-                ref_curr_idx = int(0.33 * total_demo_frames)
-                ref_target_idx = int(0.44 * total_demo_frames)
-            elif current_phase == 4:
-                ref_curr_idx = int(0.44 * total_demo_frames)
-                ref_target_idx = min(int(0.44 * total_demo_frames + phase_step_count * 8), int(0.72 * total_demo_frames))
-            elif current_phase == 5:
-                ref_curr_idx = int(0.72 * total_demo_frames)
-                ref_target_idx = int(0.85 * total_demo_frames)
-        else:
-            # 823-frame episode (e.g. screwdriver pick and place)
-            if current_phase == 1:
-                ref_curr_idx = min(220 + int(phase_step_count * 5), 265)
-                ref_target_idx = 285
-            elif current_phase == 2:
-                ref_curr_idx = 280
-                ref_target_idx = 320
-            elif current_phase == 3:
-                ref_curr_idx = 320
-                ref_target_idx = 410
-            elif current_phase == 4:
-                ref_curr_idx = 410
-                ref_target_idx = min(430 + int(phase_step_count * 15), 580)
-            elif current_phase == 5:
-                ref_curr_idx = 580
-                ref_target_idx = 660
+            logger.info("🧠 [PURE WORLD MODEL MODE] Dynamic Pick: World model CEM drives approach to bottle wherever it is. Fixed Goal: Transporting to designated place target.")
 
-        ref_curr_idx = min(ref_curr_idx, total_demo_frames - 1)
-        ref_target_idx = min(ref_target_idx, total_demo_frames - 1)
+        # Ensure robot is at Pre-Approach height above bottle if starting from Home/table center (hybrid mode only)
+        if not args.pure_wm:
+            init_tcp = robot.get_tcp_pose()
+            dist_init_to_pick = float(np.hypot(init_tcp[0] - target_pick_xy[0], init_tcp[1] - target_pick_xy[1]))
+            if dist_init_to_pick > 100.0:
+                logger.info(f"📍 Robot is at ({init_tcp[0]:.1f}, {init_tcp[1]:.1f}, {init_tcp[2]:.1f}) — {dist_init_to_pick:.1f}mm away from bottle pick pose.")
+                logger.info(f"🚀 Moving to Pre-Approach above Bottle: X={target_pick_xy[0]:.1f}, Y={target_pick_xy[1]:.1f}, Z={target_lift_z:.1f}mm, Rz={target_pick_pose[5]:.1f}°...")
+                pre_approach = np.array(
+                    [target_pick_xy[0], target_pick_xy[1], max(init_tcp[2], target_lift_z), target_pick_pose[3], target_pick_pose[4], target_pick_pose[5]],
+                    dtype=np.float32,
+                )
+                robot._move_linear(pre_approach, speed=min(speed, 25.0), timeout_sec=18.0)
+                time.sleep(0.5)
 
-        curr_ref = all_demo_imgs[ref_curr_idx]
-        future_ref = all_demo_imgs[ref_target_idx]
+        rollout_telemetry = []
+        for step in range(args.max_steps):
+            phase_label = phase_names.get(current_phase, "COMPLETED")
+            logger.info(f"\n" + "=" * 55)
+            logger.info(f"Policy Step {step + 1}/{args.max_steps} | Phase {current_phase}/5: {phase_label}")
+            logger.info("=" * 55)
 
-        # Step JEPA Policy
-        retarget_flag = not args.no_retarget if args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"] else False
-        action_7d, goal_latent, dist, advance, reason = runner.step(
-            current_obs_rgb=obs_frame,
-            current_robot_pose=current_pose,
-            ref_curr_rgb=curr_ref,
-            ref_target_rgb=future_ref,
-            retarget_goal=retarget_flag,
-        )
+            if current_phase > 5:
+                logger.info("🎉 All 5 Pick-and-Place phases completed successfully!")
+                break
 
-        retarget_info = getattr(runner, "last_retarget_info", {})
-        wm_pred_err = getattr(runner, "last_prediction_error", None)
+            # Acquire observation
+            if camera is not None:
+                ret, obs_frame = camera.read()
+                if not ret or obs_frame is None:
+                    logger.warning("Failed to grab camera frame. Reusing previous frame.")
+                    obs_frame = all_demo_imgs[ref_curr_idx].copy()
+                elif args.rotate_camera != 0:
+                    import cv2
+                    if args.rotate_camera == 180:
+                        obs_frame = cv2.rotate(obs_frame, cv2.ROTATE_180)
+                    elif args.rotate_camera == 90:
+                        obs_frame = cv2.rotate(obs_frame, cv2.ROTATE_90_CLOCKWISE)
+                    elif args.rotate_camera == 270:
+                        obs_frame = cv2.rotate(obs_frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            else:
+                obs_frame = all_demo_imgs[ref_curr_idx].copy()
 
-        logger.info(f"Active Ref Goal: Frame {ref_target_idx}/{total_demo_frames} ({phase_label})")
-        logger.info(f"Planned Action Delta: {[round(float(x), 4) for x in action_7d]}")
-        logger.info(f"Latent L1 Progress Distance: {dist:.6f}")
-        if wm_pred_err is not None:
-            logger.info(f"🔮 [WORLD MODEL] 1-Step Pred Error: ||ẑ_t - z_t||₁ = {wm_pred_err:.6f}")
-        if retarget_info:
-            logger.info(
-                f"🎯 [DINOv2 ATTN] Live Patch={retarget_info.get('live_bottle_patch')} | "
-                f"Ref Patch={retarget_info.get('ref_bottle_patch')} | "
-                f"Δ={retarget_info.get('patch_delta')} | CosSim={retarget_info.get('cosine_similarity', 0.0):.4f}"
+            current_pose = robot.get_tcp_pose()
+
+            # Update reference demonstration pair based on active milestone phase
+            if args.pure_wm:
+                # Pure World Model Mode: Advance subgoals along demonstration trajectory
+                frac = (step + 1) / float(args.max_steps)
+                ref_target_idx = min(int(frac * total_demo_frames), total_demo_frames - 1)
+                ref_curr_idx = max(0, ref_target_idx - max(1, int(0.08 * total_demo_frames)))
+            elif total_demo_frames <= 400:
+                # 361-frame episode (e.g. bottle pick and place)
+                if current_phase == 1:
+                    ref_curr_idx = min(int(phase_step_count * 5), int(0.20 * total_demo_frames))
+                    ref_target_idx = int(0.25 * total_demo_frames)
+                elif current_phase == 2:
+                    ref_curr_idx = int(0.25 * total_demo_frames)
+                    ref_target_idx = int(0.33 * total_demo_frames)
+                elif current_phase == 3:
+                    ref_curr_idx = int(0.33 * total_demo_frames)
+                    ref_target_idx = int(0.44 * total_demo_frames)
+                elif current_phase == 4:
+                    ref_curr_idx = int(0.44 * total_demo_frames)
+                    ref_target_idx = min(int(0.44 * total_demo_frames + phase_step_count * 8), int(0.72 * total_demo_frames))
+                elif current_phase == 5:
+                    ref_curr_idx = int(0.72 * total_demo_frames)
+                    ref_target_idx = int(0.85 * total_demo_frames)
+                # 823-frame episode (e.g. screwdriver pick and place)
+                if current_phase == 1:
+                    ref_curr_idx = min(220 + int(phase_step_count * 5), 265)
+                    ref_target_idx = 285
+                elif current_phase == 2:
+                    ref_curr_idx = 280
+                    ref_target_idx = 320
+                elif current_phase == 3:
+                    ref_curr_idx = 320
+                    ref_target_idx = 410
+                elif current_phase == 4:
+                    ref_curr_idx = 410
+                    ref_target_idx = min(430 + int(phase_step_count * 15), 580)
+                elif current_phase == 5:
+                    ref_curr_idx = 580
+                    ref_target_idx = 660
+
+            ref_curr_idx = min(ref_curr_idx, total_demo_frames - 1)
+            ref_target_idx = min(ref_target_idx, total_demo_frames - 1)
+
+            curr_ref = all_demo_imgs[ref_curr_idx]
+            future_ref = all_demo_imgs[ref_target_idx]
+
+            # Step JEPA Policy
+            retarget_flag = not args.no_retarget if args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"] else False
+            action_7d, goal_latent, dist, advance, reason = runner.step(
+                current_obs_rgb=obs_frame,
+                current_robot_pose=current_pose,
+                ref_curr_rgb=curr_ref,
+                ref_target_rgb=future_ref,
+                retarget_goal=retarget_flag,
             )
 
-        # Phase-Specific Control Guarantees (Hybrid mode only):
-        if not args.pure_wm:
-            # In Phase 1 (DESCENT), keep XY centered over target and descend in Z
-            if current_phase == 1:
-                if grounded_target_xy is not None:
-                    # Direct fine centering over the detected object (if grounding enabled)
-                    err_x = float(grounded_target_xy[0] - current_pose[0])
-                    err_y = float(grounded_target_xy[1] - current_pose[1])
-                    action_7d[0] = float(np.clip(err_x * 0.001, -0.015, 0.015))
-                    action_7d[1] = float(np.clip(err_y * 0.001, -0.015, 0.015))
-                # Ensure steady vertical descent (25-30 mm/step downward)
-                if action_7d[2] > -0.015:
-                    action_7d[2] = -0.028
+            retarget_info = getattr(runner, "last_retarget_info", {})
+            wm_pred_err = getattr(runner, "last_prediction_error", None)
 
-            # In Phase 2 (GRASP), force gripper closed and hold arm steady
-            elif current_phase == 2:
-                action_7d[6] = 1.0
-                action_7d[0] = 0.0
-                action_7d[1] = 0.0
-                action_7d[2] = 0.0
+            logger.info(f"Active Ref Goal: Frame {ref_target_idx}/{total_demo_frames} ({phase_label})")
+            logger.info(f"Planned Action Delta: {[round(float(x), 4) for x in action_7d]}")
+            logger.info(f"Latent L1 Progress Distance: {dist:.6f}")
+            if wm_pred_err is not None:
+                logger.info(f"🔮 [WORLD MODEL] 1-Step Pred Error: ||ẑ_t - z_t||₁ = {wm_pred_err:.6f}")
+            if retarget_info:
+                logger.info(
+                    f"🎯 [DINOv2 ATTN] Live Patch={retarget_info.get('live_bottle_patch')} | "
+                    f"Ref Patch={retarget_info.get('ref_bottle_patch')} | "
+                    f"Δ={retarget_info.get('patch_delta')} | CosSim={retarget_info.get('cosine_similarity', 0.0):.4f}"
+                )
 
-            # In Phase 3 (LIFT), keep gripper closed and lift cleanly upward
-            elif current_phase == 3:
-                action_7d[6] = 1.0
-                action_7d[0] = 0.0
-                action_7d[1] = 0.0
-                action_7d[2] = 0.04  # 40 mm upward lift per step to clear tabletop cleanly
+            # Phase-Specific Control Guarantees (Hybrid mode only):
+            if not args.pure_wm:
+                # In Phase 1 (DESCENT), keep XY centered over target and descend in Z
+                if current_phase == 1:
+                    if grounded_target_xy is not None:
+                        # Direct fine centering over the detected object (if grounding enabled)
+                        err_x = float(grounded_target_xy[0] - current_pose[0])
+                        err_y = float(grounded_target_xy[1] - current_pose[1])
+                        action_7d[0] = float(np.clip(err_x * 0.001, -0.015, 0.015))
+                        action_7d[1] = float(np.clip(err_y * 0.001, -0.015, 0.015))
+                    # Ensure steady vertical descent (25-30 mm/step downward)
+                    if action_7d[2] > -0.015:
+                        action_7d[2] = -0.028
 
-            # In Phase 4 (TRANSPORT), carry securely towards place target
-            elif current_phase == 4:
-                action_7d[6] = 1.0
-                # Guide Cartesian trajectory towards place target
-                dx_tray = np.clip((target_place_xy[0] - current_pose[0]) * 0.001, -0.04, 0.04)
-                dy_tray = np.clip((target_place_xy[1] - current_pose[1]) * 0.001, -0.04, 0.05)
-                action_7d[0] = float(dx_tray)
-                action_7d[1] = float(dy_tray)
-                if current_pose[2] < target_lift_z - 15.0:
-                    action_7d[2] = 0.02
-                else:
+                # In Phase 2 (GRASP), force gripper closed and hold arm steady
+                elif current_phase == 2:
+                    action_7d[6] = 1.0
+                    action_7d[0] = 0.0
+                    action_7d[1] = 0.0
                     action_7d[2] = 0.0
 
-            # In Phase 5 (RELEASE), lower to place position and open gripper
-            elif current_phase == 5:
-                action_7d[0] = 0.0
-                action_7d[1] = 0.0
-                action_7d[2] = -0.025
-                if current_pose[2] <= target_place_z + 4.0 or phase_step_count >= 3:
-                    action_7d[6] = 0.0
-        else:
-            # 🧠 Pure World Model Mode:
-            # Raw CEM action_7d from the world model drives (dX, dY, dZ, dRx, dRy, dRz, gripper)
-            # directly with zero hardcoded pick/place coordinates or pixel-to-robot overrides.
-            logger.info(
-                f"🧠 [PURE WM] Raw CEM Action: "
-                f"dXYZ=({action_7d[0]*1000:.1f}, {action_7d[1]*1000:.1f}, {action_7d[2]*1000:.1f})mm | "
-                f"grip={action_7d[6]:.2f}"
-            )
+                # In Phase 3 (LIFT), keep gripper closed and lift cleanly upward
+                elif current_phase == 3:
+                    action_7d[6] = 1.0
+                    action_7d[0] = 0.0
+                    action_7d[1] = 0.0
+                    action_7d[2] = 0.04  # 40 mm upward lift per step to clear tabletop cleanly
 
-        # Coordinate frame alignment between camera/DROID model and Fairino base
-        dino_cfg = config.get("dino_wm", {})
-        is_jepa_wms_model = args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"]
-        invert_dx = args.invert_dx or (is_jepa_wms_model and dino_cfg.get("invert_dx", False))
-        invert_dy = args.invert_dy or (is_jepa_wms_model and dino_cfg.get("invert_dy", False))
-        invert_dz = args.invert_dz or (is_jepa_wms_model and dino_cfg.get("invert_dz", False))
+                # In Phase 4 (TRANSPORT), carry securely towards place target
+                elif current_phase == 4:
+                    action_7d[6] = 1.0
+                    # Guide Cartesian trajectory towards place target
+                    dx_tray = np.clip((target_place_xy[0] - current_pose[0]) * 0.001, -0.04, 0.04)
+                    dy_tray = np.clip((target_place_xy[1] - current_pose[1]) * 0.001, -0.04, 0.05)
+                    action_7d[0] = float(dx_tray)
+                    action_7d[1] = float(dy_tray)
+                    if current_pose[2] < target_lift_z - 15.0:
+                        action_7d[2] = 0.02
+                    else:
+                        action_7d[2] = 0.0
 
-        if invert_dx:
-            action_7d[0] = -action_7d[0]
-        if invert_dy:
-            action_7d[1] = -action_7d[1]
-        if invert_dz:
-            action_7d[2] = -action_7d[2]
+                # In Phase 5 (RELEASE), lower to place position and open gripper
+                elif current_phase == 5:
+                    action_7d[0] = 0.0
+                    action_7d[1] = 0.0
+                    action_7d[2] = -0.025
+                    if current_pose[2] <= target_place_z + 4.0 or phase_step_count >= 3:
+                        action_7d[6] = 0.0
+            else:
+                # 🧠 Pure World Model Mode:
+                # Raw CEM action_7d from the world model drives (dX, dY, dZ, dRx, dRy, dRz, gripper)
+                # directly with zero hardcoded pick/place coordinates or pixel-to-robot overrides.
+                logger.info(
+                    f"🧠 [PURE WM] Raw CEM Action: "
+                    f"dXYZ=({action_7d[0]*1000:.1f}, {action_7d[1]*1000:.1f}, {action_7d[2]*1000:.1f})mm | "
+                    f"grip={action_7d[6]:.2f}"
+                )
 
-        # CRITICAL HARDWARE SAFETY: Prevent crushing the bottle!
-        # If commanded Z would drop below 80.5mm, clamp action_7d[2] so target Z >= 80.5mm
-        future_z = current_pose[2] + action_7d[2] * 1000.0
-        if future_z < 80.5:
-            action_7d[2] = max((80.5 - current_pose[2]) / 1000.0, -0.005)
+            # Coordinate frame alignment between camera/DROID model and Fairino base
+            dino_cfg = config.get("dino_wm", {})
+            is_jepa_wms_model = args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"]
+            invert_dx = args.invert_dx or (is_jepa_wms_model and dino_cfg.get("invert_dx", False))
+            invert_dy = args.invert_dy or (is_jepa_wms_model and dino_cfg.get("invert_dy", False))
+            invert_dz = args.invert_dz or (is_jepa_wms_model and dino_cfg.get("invert_dz", False))
 
-        if invert_dx or invert_dy or invert_dz:
-            logger.info(f"Dispatched Robot Action (Inverted dx={invert_dx}, dy={invert_dy}, dz={invert_dz}): {[round(float(x), 4) for x in action_7d]}")
+            if invert_dx:
+                action_7d[0] = -action_7d[0]
+            if invert_dy:
+                action_7d[1] = -action_7d[1]
+            if invert_dz:
+                action_7d[2] = -action_7d[2]
 
-        # Execute physical action
-        robot.step_action(action_7d, speed=speed)
+            # CRITICAL HARDWARE SAFETY: Prevent crushing the bottle!
+            # If commanded Z would drop below 80.5mm, clamp action_7d[2] so target Z >= 80.5mm
+            future_z = current_pose[2] + action_7d[2] * 1000.0
+            if future_z < 80.5:
+                action_7d[2] = max((80.5 - current_pose[2]) / 1000.0, -0.005)
 
-        new_pose = robot.get_tcp_pose()
-        logger.info(f"Robot Current TCP Pose: {[round(float(x), 2) for x in new_pose]}")
+            if invert_dx or invert_dy or invert_dz:
+                logger.info(f"Dispatched Robot Action (Inverted dx={invert_dx}, dy={invert_dy}, dz={invert_dz}): {[round(float(x), 4) for x in action_7d]}")
 
-        # Render step telemetries
-        if visualizer is not None:
-            visualizer.render(
-                current_obs_rgb=obs_frame,
-                reference_goal_rgb=future_ref,
-                action_7d=action_7d,
-                latent_l1_dist=dist,
-                l1_threshold=l1_threshold,
-                current_tcp_pose=new_pose,
-                step_idx=step + 1,
-                prediction_error=wm_pred_err,
-                retarget_info=retarget_info,
-            )
+            # Execute physical action
+            robot.step_action(action_7d, speed=speed)
 
-        # Record step telemetry for experiment logging
-        step_entry = {
-            "step": step + 1,
-            "phase": current_phase,
-            "latent_l1_dist": float(dist),
-            "wm_pred_error": float(wm_pred_err) if wm_pred_err is not None else None,
-            "live_bottle_patch": retarget_info.get("live_bottle_patch") if retarget_info else None,
-            "ref_bottle_patch": retarget_info.get("ref_bottle_patch") if retarget_info else None,
-            "patch_delta": retarget_info.get("patch_delta") if retarget_info else None,
-            "cosine_similarity": float(retarget_info.get("cosine_similarity", 0.0)) if retarget_info else None,
-            "tcp_pose": [float(x) for x in new_pose],
-            "action_7d": [float(x) for x in action_7d],
-        }
-        rollout_telemetry.append(step_entry)
+            new_pose = robot.get_tcp_pose()
+            logger.info(f"Robot Current TCP Pose: {[round(float(x), 2) for x in new_pose]}")
 
-        # Check physical milestone transition conditions:
-        z_curr = new_pose[2]
-        y_curr = new_pose[1]
-        x_curr = new_pose[0]
-        phase_step_count += 1
+            # Render step telemetries
+            if visualizer is not None:
+                visualizer.render(
+                    current_obs_rgb=obs_frame,
+                    reference_goal_rgb=future_ref,
+                    action_7d=action_7d,
+                    latent_l1_dist=dist,
+                    l1_threshold=l1_threshold,
+                    current_tcp_pose=new_pose,
+                    step_idx=step + 1,
+                    prediction_error=wm_pred_err,
+                    retarget_info=retarget_info,
+                )
 
-        if not args.pure_wm:
-            if current_phase == 1:
-                # Transition to GRASP when near object in both Z and XY (within 50mm of pick XY)
-                dist_xy_to_pick = float(np.hypot(x_curr - target_pick_xy[0], y_curr - target_pick_xy[1]))
-                reached_target = (z_curr <= target_pick_z + 4.0 and dist_xy_to_pick <= 50.0 and phase_step_count >= 2)
-                if reached_target or (phase_step_count >= 15 and dist_xy_to_pick <= 50.0):
-                    logger.info(f"🎯 Milestone reached: Arm at grasp pose (X={x_curr:.1f}, Y={y_curr:.1f}, Z={z_curr:.1f}mm, dist_xy={dist_xy_to_pick:.1f}mm) -> Entering Phase 2 (GRASP).")
-                    current_phase = 2
-                    phase_step_count = 0
-            elif current_phase == 2:
-                # Grasp object firmly with gripper
-                robot.set_gripper(1.0)
-                time.sleep(1.2)  # Ensure fingers physically clamp shut before lifting
-                if phase_step_count >= 2:
-                    logger.info("🎯 Milestone reached: Gripper closed firmly on object -> Entering Phase 3 (LIFT).")
-                    current_phase = 3
-                    phase_step_count = 0
-            elif current_phase == 3:
-                # Lift object off table (Z >= target_lift_z - 10mm or after 5 lift steps)
-                if (z_curr >= target_lift_z - 10.0 and phase_step_count >= 2) or phase_step_count >= 5:
-                    logger.info(f"🎯 Milestone reached: Object lifted off table (Z={z_curr:.1f}mm) -> Entering Phase 4 (TRANSPORT).")
-                    current_phase = 4
-                    phase_step_count = 0
-            elif current_phase == 4:
-                # Transport across table toward place target (reached within 60mm of target or after 18 steps)
-                dist_to_place = float(np.hypot(target_place_xy[0] - x_curr, target_place_xy[1] - y_curr))
-                reached_tray = (dist_to_place <= 60.0 and phase_step_count >= 4)
-                if reached_tray or phase_step_count >= 18:
-                    logger.info(f"🎯 Milestone reached: End effector reached place location (X={x_curr:.1f}, Y={y_curr:.1f}mm) -> Entering Phase 5 (PLACE).")
-                    current_phase = 5
-                    phase_step_count = 0
-            elif current_phase == 5:
-                # Place down at target (Z <= target_place_z + 4mm or after 6 placement steps)
-                if z_curr <= target_place_z + 4.0 or phase_step_count >= 6:
-                    robot.set_gripper(0.0)
-                    time.sleep(1.0)
-                    logger.info("🎉 Milestone reached: Object successfully placed and released.")
-                    current_phase = 6
-                    break
-        else:
-            # Pure World Model Mode: Progress is indicated by demonstration milestone fraction
-            pct = int((step + 1) / args.max_steps * 100)
-            logger.info(f"📈 [PURE WORLD MODEL PROGRESS] {pct}% of demonstration horizon completed (Ref Frame: {ref_target_idx}/{total_demo_frames})")
+            # Record step telemetry for experiment logging
+            step_entry = {
+                "step": step + 1,
+                "phase": current_phase,
+                "latent_l1_dist": float(dist),
+                "wm_pred_error": float(wm_pred_err) if wm_pred_err is not None else None,
+                "live_bottle_patch": retarget_info.get("live_bottle_patch") if retarget_info else None,
+                "ref_bottle_patch": retarget_info.get("ref_bottle_patch") if retarget_info else None,
+                "patch_delta": retarget_info.get("patch_delta") if retarget_info else None,
+                "cosine_similarity": float(retarget_info.get("cosine_similarity", 0.0)) if retarget_info else None,
+                "tcp_pose": [float(x) for x in new_pose],
+                "action_7d": [float(x) for x in action_7d],
+            }
+            rollout_telemetry.append(step_entry)
+
+            # Check physical milestone transition conditions:
+            z_curr = new_pose[2]
+            y_curr = new_pose[1]
+            x_curr = new_pose[0]
+            phase_step_count += 1
+
+            if not args.pure_wm:
+                if current_phase == 1:
+                    # Transition to GRASP when near object in both Z and XY (within 50mm of pick XY)
+                    dist_xy_to_pick = float(np.hypot(x_curr - target_pick_xy[0], y_curr - target_pick_xy[1]))
+                    reached_target = (z_curr <= target_pick_z + 4.0 and dist_xy_to_pick <= 50.0 and phase_step_count >= 2)
+                    if reached_target or (phase_step_count >= 15 and dist_xy_to_pick <= 50.0):
+                        logger.info(f"🎯 Milestone reached: Arm at grasp pose (X={x_curr:.1f}, Y={y_curr:.1f}, Z={z_curr:.1f}mm, dist_xy={dist_xy_to_pick:.1f}mm) -> Entering Phase 2 (GRASP).")
+                        current_phase = 2
+                        phase_step_count = 0
+                elif current_phase == 2:
+                    # Grasp object firmly with gripper
+                    robot.set_gripper(1.0)
+                    time.sleep(1.2)  # Ensure fingers physically clamp shut before lifting
+                    if phase_step_count >= 2:
+                        logger.info("🎯 Milestone reached: Gripper closed firmly on object -> Entering Phase 3 (LIFT).")
+                        current_phase = 3
+                        phase_step_count = 0
+                elif current_phase == 3:
+                    # Lift object off table (Z >= target_lift_z - 10mm or after 5 lift steps)
+                    if (z_curr >= target_lift_z - 10.0 and phase_step_count >= 2) or phase_step_count >= 5:
+                        logger.info(f"🎯 Milestone reached: Object lifted off table (Z={z_curr:.1f}mm) -> Entering Phase 4 (TRANSPORT).")
+                        current_phase = 4
+                        phase_step_count = 0
+                elif current_phase == 4:
+                    # Transport across table toward place target (reached within 60mm of target or after 18 steps)
+                    dist_to_place = float(np.hypot(target_place_xy[0] - x_curr, target_place_xy[1] - y_curr))
+                    reached_tray = (dist_to_place <= 60.0 and phase_step_count >= 4)
+                    if reached_tray or phase_step_count >= 18:
+                        logger.info(f"🎯 Milestone reached: End effector reached place location (X={x_curr:.1f}, Y={y_curr:.1f}mm) -> Entering Phase 5 (PLACE).")
+                        current_phase = 5
+                        phase_step_count = 0
+                elif current_phase == 5:
+                    # Place down at target (Z <= target_place_z + 4mm or after 6 placement steps)
+                    if z_curr <= target_place_z + 4.0 or phase_step_count >= 6:
+                        robot.set_gripper(0.0)
+                        time.sleep(1.0)
+                        logger.info("🎉 Milestone reached: Object successfully placed and released.")
+                        current_phase = 6
+                        break
+            else:
+                # Pure World Model Mode: Progress is indicated by demonstration milestone fraction
+                pct = int((step + 1) / args.max_steps * 100)
+                logger.info(f"📈 [PURE WORLD MODEL PROGRESS] {pct}% of demonstration horizon completed (Ref Frame: {ref_target_idx}/{total_demo_frames})")
+
+
+        all_telemetry.extend(rollout_telemetry)
+
+        if not args.loop:
+            break
+        if args.max_cycles > 0 and cycle_idx >= args.max_cycles:
+            logger.info(f"🏁 [CLOSED-LOOP] Reached max_cycles={args.max_cycles}. Stopping.")
+            break
+
+        logger.info(f"🏠 [CLOSED-LOOP] Returning to HOME pose before next cycle...")
+        robot.set_gripper(0.0)
+        robot._move_linear(home_pose, speed=min(speed, 25.0), timeout_sec=18.0)
+        logger.info(f"⏳ [CLOSED-LOOP] Waiting {args.loop_delay:.1f}s — move the bottle to any new spot on the black cloth (Ctrl+C to stop)...")
+        time.sleep(max(0.5, float(args.loop_delay)))
+    except KeyboardInterrupt:
+        logger.info("\n🛑 [CLOSED-LOOP] Interrupted by user (Ctrl+C). Cleaning up safely...")
+
+    rollout_telemetry = all_telemetry
 
     # Cleanup
     if camera is not None:

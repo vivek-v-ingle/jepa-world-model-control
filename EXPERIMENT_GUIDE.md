@@ -77,6 +77,10 @@ Use `config/deploy_config_fast.yaml` (`cem_steps: 3`, `samples: 32`, `rollout: 2
   ```bash
   python3 scripts/run_offline_rollout.py --model vjepa2_ac --config config/deploy_config_fast.yaml --ref_episode data/reference/side_bottle_demo.h5 --live --camera zed --visualize --max_steps 30 --speed 35
   ```
+- **Continuous Closed-Loop Variable-Pick Demo (`--loop`)**:
+  ```bash
+  python3 scripts/run_offline_rollout.py --model jepa_wm --config config/deploy_config_fast.yaml --ref_episode data/reference/fr10_pick_and_place.h5 --live --camera zed --visualize --speed 35 --max_steps 30 --loop --loop_delay 5.0
+  ```
 - **Run without Visual Centroid Grounding (Pure Reference Demonstration)**:
   ```bash
   python3 scripts/run_offline_rollout.py --model dino_wm --config config/deploy_config_fast.yaml --ref_episode data/reference/side_bottle_demo.h5 --live --camera zed --visualize --max_steps 30 --speed 35 --no_grounding
