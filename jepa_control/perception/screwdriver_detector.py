@@ -6,9 +6,11 @@ and computes Cartesian approach offsets relative to the reference demonstration.
 
 from __future__ import annotations
 import logging
+from pathlib import Path
 from typing import Optional, Tuple, Dict
 import numpy as np
 import cv2
+import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -100,17 +102,62 @@ def detect_screwdriver(
     return best_candidate
 
 
+_EXTRINSICS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "zed_extrinsics.yaml"
+
+
+def _sample_xyz_median(
+    xyz_map: np.ndarray,
+    u: float,
+    v: float,
+    radius: int = 6,
+    prefer_nearest: bool = False,
+) -> Optional[np.ndarray]:
+    """Return median valid (X, Y, Z) mm from a small patch around (u, v).
+    When prefer_nearest=True, uses the nearest 25% depth pixels so a thin bottle cap
+    doesn't get averaged/overridden by the deeper tabletop behind it.
+    """
+    h, w = xyz_map.shape[:2]
+    ui, vi = int(round(u)), int(round(v))
+    y0, y1 = max(0, vi - radius), min(h, vi + radius + 1)
+    x0, x1 = max(0, ui - radius), min(w, ui + radius + 1)
+    patch = xyz_map[y0:y1, x0:x1].reshape(-1, 3)
+    valid = np.isfinite(patch).all(axis=1) & (np.abs(patch[:, 2]) > 50.0)
+    if int(valid.sum()) < 3:
+        return None
+    pts = patch[valid]
+    if prefer_nearest and len(pts) >= 4:
+        z_thresh = np.percentile(pts[:, 2], 25)
+        near_pts = pts[pts[:, 2] <= z_thresh]
+        if len(near_pts) >= 2:
+            pts = near_pts
+    return np.median(pts, axis=0).astype(np.float64)
+
+
+def _load_extrinsics_matrix() -> Optional[np.ndarray]:
+    """Load 4x4 T_base_cam matrix from config/zed_extrinsics.yaml if present."""
+    if not _EXTRINSICS_PATH.exists():
+        return None
+    try:
+        data = yaml.safe_load(_EXTRINSICS_PATH.read_text(encoding="utf-8"))
+        mat = np.array(data["T_base_cam"], dtype=np.float64)
+        if mat.shape == (4, 4):
+            return mat
+    except Exception as exc:
+        logger.warning(f"[GROUNDING] Failed to load {_EXTRINSICS_PATH}: {exc}")
+    return None
+
+
 def compute_grounded_pick_pose(
     image_rgb: np.ndarray,
     nominal_x: float = NOMINAL_ROBOT_X0,
     nominal_y: float = NOMINAL_ROBOT_Y0,
     z_height: float = DEFAULT_APPROACH_Z,
+    xyz_map: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Optional[Tuple[float, float]]]:
     """
     Computes the 6D Cartesian pre-approach waypoint based on live visual detection.
-    
-    Returns:
-        (target_pose_6d, (center_u, center_v))
+    Uses ZED 3D point cloud + config/zed_extrinsics.yaml when available, falling back
+    to the 2D overhead pixel-to-base mapping otherwise.
     """
     det = detect_screwdriver(image_rgb)
     
@@ -120,6 +167,22 @@ def compute_grounded_pick_pose(
 
     cu, cv, cw, ch = det
     logger.info(f"[GROUNDING] Target object detected at U={cu:.1f}, V={cv:.1f} (size={cw:.0f}x{ch:.0f} px)")
+
+    # Prefer true 3D ZED stereo grounding when calibrated extrinsics exist
+    T_base_cam = _load_extrinsics_matrix()
+    if xyz_map is not None and T_base_cam is not None:
+        pt_cam = _sample_xyz_median(xyz_map, cu, cv, radius=5, prefer_nearest=True)
+        if pt_cam is not None:
+            pt_base = (T_base_cam @ np.append(pt_cam, 1.0))[:3]
+            gx = float(np.clip(pt_base[0], -1000.0, -200.0))
+            gy = float(np.clip(pt_base[1], -1000.0, -150.0))
+            logger.info(
+                f"[GROUNDING 3D] ZED XYZ_cam=({pt_cam[0]:.1f}, {pt_cam[1]:.1f}, {pt_cam[2]:.1f})mm -> "
+                f"Base=({gx:.1f}, {gy:.1f}, {pt_base[2]:.1f})mm"
+            )
+            pose = np.array([gx, gy, z_height, -178.83, -3.37, LIVE_RZ0], dtype=np.float32)
+            return pose, (cu, cv)
+        logger.warning("[GROUNDING 3D] Invalid/NaN ZED depth at target pixel; falling back to 2D mapping.")
 
     # Compute pixel delta from verified live anchor position (pick)
     du = cu - LIVE_U0

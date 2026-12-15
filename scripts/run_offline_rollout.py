@@ -60,6 +60,7 @@ def main():
     parser.add_argument("--loop", action="store_true", help="Continuously run pick-and-place cycles in a closed loop until Ctrl+C")
     parser.add_argument("--loop_delay", type=float, default=3.5, help="Seconds to pause at HOME between cycles in --loop mode")
     parser.add_argument("--max_cycles", type=int, default=0, help="Max cycles in --loop mode (0 = unlimited until Ctrl+C)")
+    parser.add_argument("--save_dataset", type=str, default=None, help="Directory to save per-cycle HDF5 (obs, robot_states, actions) episodes for world-model training")
     args = parser.parse_args()
 
     # 1. Load Configurations
@@ -166,19 +167,25 @@ def main():
                 robot._move_linear(elev_target, speed=speed, timeout_sec=3.0)
                 time.sleep(0.5)
 
-            ret, init_obs = camera.read()
+            ret, init_obs, init_xyz = camera.read_with_xyz()
             if ret and init_obs is not None:
                 if args.rotate_camera != 0:
                     import cv2
                     if args.rotate_camera == 180:
                         init_obs = cv2.rotate(init_obs, cv2.ROTATE_180)
+                        if init_xyz is not None:
+                            init_xyz = cv2.rotate(init_xyz, cv2.ROTATE_180)
                     elif args.rotate_camera == 90:
                         init_obs = cv2.rotate(init_obs, cv2.ROTATE_90_CLOCKWISE)
+                        if init_xyz is not None:
+                            init_xyz = cv2.rotate(init_xyz, cv2.ROTATE_90_CLOCKWISE)
                     elif args.rotate_camera == 270:
                         init_obs = cv2.rotate(init_obs, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                        if init_xyz is not None:
+                            init_xyz = cv2.rotate(init_xyz, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
                 curr_tcp = robot.get_tcp_pose()
-                grounded_pose, det_coords = compute_grounded_pick_pose(init_obs)
+                grounded_pose, det_coords = compute_grounded_pick_pose(init_obs, xyz_map=init_xyz)
                 if det_coords is not None:
                     grounded_target_xy = (float(grounded_pose[0]), float(grounded_pose[1]))
                     dist_xy = float(np.hypot(grounded_pose[0] - curr_tcp[0], grounded_pose[1] - curr_tcp[1]))
@@ -267,6 +274,9 @@ def main():
                 time.sleep(0.5)
 
         rollout_telemetry = []
+        ep_frames = []
+        ep_states = []
+        ep_actions = []
         for step in range(args.max_steps):
             phase_label = phase_names.get(current_phase, "COMPLETED")
             logger.info(f"\n" + "=" * 55)
@@ -482,6 +492,10 @@ def main():
                 "action_7d": [float(x) for x in action_7d],
             }
             rollout_telemetry.append(step_entry)
+            if args.save_dataset:
+                ep_frames.append(obs_frame.copy())
+                ep_states.append(np.asarray(current_pose, dtype=np.float32))
+                ep_actions.append(np.asarray(action_7d, dtype=np.float32))
 
             # Check physical milestone transition conditions:
             z_curr = new_pose[2]
@@ -535,6 +549,20 @@ def main():
 
 
         all_telemetry.extend(rollout_telemetry)
+
+        if args.save_dataset and ep_frames:
+            import h5py
+            ds_dir = Path(args.save_dataset)
+            ds_dir.mkdir(parents=True, exist_ok=True)
+            ts_tag = time.strftime("%Y%m%d_%H%M%S")
+            ep_path = ds_dir / f"episode_{ts_tag}_c{cycle_idx}.h5"
+            with h5py.File(ep_path, "w") as hf:
+                obs_grp = hf.create_group("observations")
+                img_grp = obs_grp.create_group("images")
+                img_grp.create_dataset("camera_front", data=np.stack(ep_frames), compression="gzip")
+                hf.create_dataset("robot_states", data=np.stack(ep_states))
+                hf.create_dataset("actions", data=np.stack(ep_actions))
+            logger.info(f"💾 [DATASET] Saved {len(ep_frames)}-step episode to: {ep_path}")
 
         if not args.loop:
             break

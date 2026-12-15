@@ -17,6 +17,9 @@ class BaseCamera:
     """Abstract interface for video capture sources."""
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         raise NotImplementedError
+    def read_with_xyz(self) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray]]:
+        ret, rgb = self.read()
+        return ret, rgb, None
     def release(self):
         pass
 
@@ -45,7 +48,7 @@ class ZEDCamera(BaseCamera):
         }
         self.init_params.camera_resolution = res_dict.get(resolution, sl.RESOLUTION.HD720)
         self.init_params.camera_fps = fps
-        self.init_params.depth_mode = sl.DEPTH_MODE.PERFORMANCE
+        self.init_params.depth_mode = getattr(sl.DEPTH_MODE, "NEURAL", sl.DEPTH_MODE.PERFORMANCE)
         self.init_params.coordinate_units = sl.UNIT.MILLIMETER
 
         status = self.zed.open(self.init_params)
@@ -54,6 +57,7 @@ class ZEDCamera(BaseCamera):
 
         self.runtime_params = sl.RuntimeParameters()
         self.image_zed = sl.Mat()
+        self.xyz_zed = sl.Mat()
         logger.info("[CAMERA] ZED Camera successfully initialized.")
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
@@ -65,6 +69,17 @@ class ZEDCamera(BaseCamera):
             rgb_np = cv2.cvtColor(rgba_np, cv2.COLOR_BGRA2RGB)
             return True, rgb_np
         return False, None
+
+    def read_with_xyz(self) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Captures both RGB [H, W, 3] and 3D point cloud [H, W, 3] in mm (camera frame)."""
+        if self.zed.grab(self.runtime_params) == sl.ERROR_CODE.SUCCESS:
+            self.zed.retrieve_image(self.image_zed, sl.VIEW.LEFT)
+            self.zed.retrieve_measure(self.xyz_zed, sl.MEASURE.XYZRGBA)
+            rgba_np = self.image_zed.get_data()
+            rgb_np = cv2.cvtColor(rgba_np, cv2.COLOR_BGRA2RGB)
+            xyz_np = self.xyz_zed.get_data()[:, :, :3].copy()
+            return True, rgb_np, xyz_np
+        return False, None, None
 
     def release(self):
         self.zed.close()
