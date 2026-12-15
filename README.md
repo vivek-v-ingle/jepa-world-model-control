@@ -20,30 +20,31 @@ graph LR
         Proprio["Robot State (s_t)"]
     end
 
-    subgraph "JEPA Core (jepa_control/models)"
-        Encoder["V-JEPA 2.1 Encoder"]
-        Dreamer["Dreamer Predictor"]
-        WorldModel["Action-Conditioned Predictor (F_wm)"]
+    subgraph "JEPA Core & World Models"
+        Encoder["DINOv2 / DINOv3 / V-JEPA 2 Encoder"]
+        WorldModel["Action-Conditioned Predictor (ViT / AdaLN / AC)"]
+        Retarget["Latent Patch Attention & Goal Tracker"]
     end
 
-    subgraph "Planner (jepa_control/planner)"
+    subgraph "Planner & Grounding"
         CEM["CEM Latent Planner"]
-        Tracker["Adaptive Goal Tracker"]
+        Grounding["Overhead Visual Grounding"]
     end
 
     subgraph "Perception & Robot (jepa_control/)"
-        Camera["ZED / USB Camera Stream"]
-        Driver["Fairino Driver (RPC / MoveL)"]
+        Camera["ZED 2 / USB Camera Stream"]
+        Driver["Fairino FR10 Driver (RPC / MoveL)"]
         Vis["Dual-Mode Visualizer (GUI / MP4)"]
     end
 
     Demo & Obs --> Encoder
-    Encoder --> Dreamer
-    Dreamer --> Tracker
-    Tracker --> CEM
+    Encoder --> Retarget
+    Retarget --> CEM
     Proprio & Obs --> WorldModel
     WorldModel <--> CEM
     Camera --> Obs
+    Obs --> Grounding
+    Grounding --> Driver
     CEM --> Driver
     Driver --> Vis
 ```
@@ -55,22 +56,30 @@ graph LR
 ```text
 jepa-world-model-control/
 ├── config/
-│   ├── deploy_config.yaml         # Model, checkpoint, and planner settings
+│   ├── deploy_config.yaml         # Full-budget model, checkpoint, and planner settings
+│   ├── deploy_config_fast.yaml    # Fast CEM config (3 iters, 32 samples, horizon 2)
 │   └── fairino_robot.yaml         # Controller IP, speed limits, and coordinate bounds
 ├── jepa_control/
 │   ├── models/                    # Core JEPA neural networks (V-JEPA, Dreamer, AC-Predictor)
-│   ├── planner/                   # Latent-space Cross-Entropy Method optimizer
-│   ├── perception/                # ZED/USB Camera streaming, image preprocessing & transforms
+│   ├── planner/                   # CEM optimizer, adaptive goal tracker, latent patch attention
+│   │   ├── adaptive_goal.py       # Dynamic latent goal progression
+│   │   ├── cem_planner.py         # Cross-Entropy Method planner
+│   │   └── latent_patch_attention.py # DINO latent patch attention goal retargeting
+│   ├── perception/                # ZED/USB camera streaming, transforms & tabletop grounding
 │   │   ├── camera.py              # Native PyZED / OpenCV camera interface
+│   │   ├── screwdriver_detector.py # Overhead black-cloth object detection & FR10 XY mapping
 │   │   └── transforms.py          # Patch tokenization and ImageNet normalization
 │   ├── robot/                     # Fairino FR10 XML-RPC driver with Dry-Run / Mock mode
 │   │   ├── base_robot.py          # Abstract robot interface
-│   │   └── fairino_driver.py      # Production Fairino RPC driver
+│   │   └── fairino_driver.py      # Production Fairino RPC driver (anti-crush Z floor)
 │   └── pipeline/                  # Closed-loop execution engine & visualizer
-│       ├── policy_runner.py       # End-to-end execution pipeline
+│       ├── dino_wm_runner.py      # Meta FAIR DINO-WM / JEPA-WM / V-JEPA-2-AC runner
+│       ├── policy_runner.py       # V-JEPA 2.1 Dreamer execution pipeline
 │       └── visualizer.py          # Real-time multi-panel HUD & MP4 recorder
 ├── scripts/
-│   ├── run_offline_rollout.py     # Unified policy execution script (Mock / Live + ZED)
+│   ├── run_offline_rollout.py     # Unified policy execution (Mock / Live + ZED + --loop)
+│   ├── reset_to_home.py           # Safe MoveL reset to tabletop ready pose
+│   ├── record_fairino_episodes.py # Multi-episode FR10 + ZED dataset recorder
 │   └── test_fairino_dry_run.py    # Hardware test & mock validation script
 ├── pyproject.toml
 └── requirements.txt
