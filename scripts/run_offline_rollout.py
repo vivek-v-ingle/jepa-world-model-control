@@ -420,7 +420,8 @@ def main():
                 elif current_phase == 5:
                     ref_curr_idx = int(0.72 * total_demo_frames)
                     ref_target_idx = int(0.85 * total_demo_frames)
-                # 823-frame episode (e.g. screwdriver pick and place)
+            else:
+                # >400-frame episode (e.g. 823-frame screwdriver pick and place)
                 if current_phase == 1:
                     ref_curr_idx = min(220 + int(phase_step_count * 5), 265)
                     ref_target_idx = 285
