@@ -83,10 +83,10 @@ class FairinoDriver(BaseRobot):
         self.safe_z_mm = float(safe_z_mm)
         self.min_z_mm = 80.5  # Safe space floor: prevents crushing bottle (pick Z=80.9mm)
         self.max_z_mm = 350.0
-        self.min_x_mm = -1050.0
-        self.max_x_mm = -200.0
-        self.min_y_mm = -1050.0
-        self.max_y_mm = 50.0
+        self.min_x_mm = -1380.0
+        self.max_x_mm = 80.0
+        self.min_y_mm = -1320.0
+        self.max_y_mm = 180.0
 
         self.max_cartesian_step_mm = float(max_cartesian_step_mm)
         self.close_pos = 90

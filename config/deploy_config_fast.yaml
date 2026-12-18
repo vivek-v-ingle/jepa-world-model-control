@@ -71,10 +71,10 @@ reference:
 
 dino_wm:
   model_name: "dino_wm_droid"
-  cem_steps: 3
-  samples: 32
-  rollout: 2
-  topk: 6
+  cem_steps: 2
+  samples: 16
+  rollout: 1
+  topk: 4
   var_scale: 0.1
   l1_threshold: 0.70
   nominal_bottle_patch: [8, 9]

@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 
 from jepa_control.pipeline.policy_runner import JEPAPolicyRunner
 from jepa_control.pipeline.dino_wm_runner import DinoWMRunner
+from jepa_control.pipeline.lewm_runner import LeWMRunner
 from jepa_control.pipeline.visualizer import PolicyVisualizer
 from jepa_control.planner.adaptive_goal import ReferenceEpisodeLoader
 from jepa_control.perception.camera import get_camera_stream
@@ -31,14 +32,16 @@ def main():
         "--model",
         type=str,
         default="dino_wm",
-        choices=["dino_wm", "jepa_wm", "vjepa2_ac", "vjepa"],
+        choices=["dino_wm", "jepa_wm", "vjepa2_ac", "lewm", "vjepa"],
         help=(
             "World model backbone (dino_wm: Meta FAIR DINO-WM DROID, "
             "jepa_wm: Meta FAIR JEPA-WM DINOv3+AdaLN DROID, "
             "vjepa2_ac: Meta FAIR V-JEPA-2-AC ViT-G DROID, "
+            "lewm: LeWorldModel ViT-Tiny+SIGReg trained on FR10, "
             "vjepa: local V-JEPA 2.1 Dreamer AC)"
         ),
     )
+    parser.add_argument("--lewm_ckpt", type=str, default=str(ROOT / "artifacts" / "lewm" / "lewm_fr10.pt"), help="Checkpoint path when --model lewm")
     parser.add_argument("--config", type=str, default=str(ROOT / "config" / "deploy_config.yaml"), help="Config YAML path")
     parser.add_argument("--robot_config", type=str, default=str(ROOT / "config" / "fairino_robot.yaml"), help="Robot config path")
     parser.add_argument("--max_steps", type=int, default=30, help="Number of policy steps to execute")
@@ -61,6 +64,8 @@ def main():
     parser.add_argument("--loop_delay", type=float, default=3.5, help="Seconds to pause at HOME between cycles in --loop mode")
     parser.add_argument("--max_cycles", type=int, default=0, help="Max cycles in --loop mode (0 = unlimited until Ctrl+C)")
     parser.add_argument("--save_dataset", type=str, default=None, help="Directory to save per-cycle HDF5 (obs, robot_states, actions) episodes for world-model training")
+    parser.add_argument("--pick_z", type=float, default=None, help="Optional override for target pick Z height in mm (e.g. 94.0 for standing bottle cap)")
+    parser.add_argument("--smooth", action="store_true", help="Smooth continuous MoveL per phase (no step-by-step start-stop jerks) while still running JEPA telemetry")
     args = parser.parse_args()
 
     # 1. Load Configurations
@@ -90,6 +95,9 @@ def main():
         config.setdefault("dino_wm", {})["model_variant"] = variant_map[args.model]
         runner = DinoWMRunner(config)
         logger.info(f"Meta FAIR {args.model.upper()} DROID model, CEM planner, and Latent Patch Attention initialized.")
+    elif args.model == "lewm":
+        runner = LeWMRunner(config, ckpt_path=args.lewm_ckpt)
+        logger.info("LeWorldModel (FR10-trained ViT-Tiny + SIGReg) and CEM planner initialized.")
     else:
         runner = JEPAPolicyRunner(config)
         logger.info("V-JEPA 2.1 Dreamer AC models and CEM planner initialized.")
@@ -146,6 +154,8 @@ def main():
             logger.info("\n" + "#" * 60)
             logger.info(f"🔁 [CLOSED-LOOP] Starting Pick-and-Place Cycle #{cycle_idx}")
             logger.info("#" * 60)
+            if hasattr(runner, "reset"):
+                runner.reset()
             if hasattr(runner, "step_count"):
                 runner.step_count = 0
             if hasattr(runner, "last_predicted_latent"):
@@ -155,6 +165,7 @@ def main():
 
         # 6.5 Visual Object Grounding for Dynamic Target Positioning
         grounded_target_xy = None
+        grounded_target_rz = None
         if not args.pure_wm and not args.no_grounding and camera is not None and args.live:
             logger.info("=" * 60)
             logger.info("🔍 Performing Visual Object Grounding for Screwdriver...")
@@ -188,6 +199,7 @@ def main():
                 grounded_pose, det_coords = compute_grounded_pick_pose(init_obs, xyz_map=init_xyz)
                 if det_coords is not None:
                     grounded_target_xy = (float(grounded_pose[0]), float(grounded_pose[1]))
+                    grounded_target_rz = float(grounded_pose[5])
                     dist_xy = float(np.hypot(grounded_pose[0] - curr_tcp[0], grounded_pose[1] - curr_tcp[1]))
                     logger.info(
                         f"🎯 [GROUNDING] Target detected at image pixel ({det_coords[0]:.1f}, {det_coords[1]:.1f}) -> "
@@ -203,6 +215,11 @@ def main():
                         robot._move_linear(align_target, speed=speed, timeout_sec=12.0)
                         curr_tcp = robot.get_tcp_pose()
                         logger.info(f"✅ [GROUNDING] Arm aligned above target. Current TCP Pose: {[round(float(x), 2) for x in curr_tcp]}")
+                elif args.loop:
+                    logger.warning("⚠️ [GROUNDING] Target not detected cleanly on black cloth — skipping cycle safely.")
+                    if args.loop_delay > 0:
+                        time.sleep(args.loop_delay)
+                    continue
 
         # 7. Execute Policy Steps with Staged Milestones
         all_demo_imgs = ref_loader.images
@@ -242,11 +259,14 @@ def main():
                         logger.info(f"🎯 Using live grounded pick XY: ({target_pick_xy[0]:.1f}, {target_pick_xy[1]:.1f}) mm")
                     else:
                         target_pick_xy = (float(pts["pick"][0]), float(pts["pick"][1]))
-                    target_pick_z = float(pts["pick"][2])
+                    target_pick_z = float(args.pick_z) if args.pick_z is not None else float(pts["pick"][2])
                     target_pick_pose = np.array(pts["pick"][:6], dtype=np.float32)
+                    target_pick_pose[2] = target_pick_z
                     if grounded_target_xy is not None:
                         target_pick_pose[0] = grounded_target_xy[0]
                         target_pick_pose[1] = grounded_target_xy[1]
+                    if grounded_target_rz is not None:
+                        target_pick_pose[5] = grounded_target_rz
                 if "place" in pts:
                     target_place_xy = (float(pts["place"][0]), float(pts["place"][1]))
                     target_place_z = float(pts["place"][2])
@@ -277,7 +297,78 @@ def main():
         ep_frames = []
         ep_states = []
         ep_actions = []
-        for step in range(args.max_steps):
+
+        if args.smooth and not args.pure_wm:
+            def _grab_obs():
+                if camera is None:
+                    return all_demo_imgs[0].copy()
+                r, fr = camera.read()
+                if not r or fr is None:
+                    return all_demo_imgs[0].copy()
+                if args.rotate_camera != 0:
+                    import cv2
+                    rot_map = {180: cv2.ROTATE_180, 90: cv2.ROTATE_90_CLOCKWISE, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+                    fr = cv2.rotate(fr, rot_map[args.rotate_camera])
+                return fr
+
+            smooth_rz = float(target_pick_pose[5])
+            smooth_rx = float(target_pick_pose[3])
+            smooth_ry = float(target_pick_pose[4])
+            smooth_waypoints = [
+                (1, int(0.25 * total_demo_frames), np.array([target_pick_xy[0], target_pick_xy[1], max(target_pick_z, 80.5), smooth_rx, smooth_ry, smooth_rz], dtype=np.float32), None),
+                (2, int(0.33 * total_demo_frames), None, 1.0),
+                (3, int(0.44 * total_demo_frames), np.array([target_pick_xy[0], target_pick_xy[1], target_lift_z, smooth_rx, smooth_ry, smooth_rz], dtype=np.float32), None),
+                (4, int(0.72 * total_demo_frames), np.array([target_place_xy[0], target_place_xy[1], target_lift_z, smooth_rx, smooth_ry, 81.05], dtype=np.float32), None),
+                (5, int(0.85 * total_demo_frames), np.array([target_place_xy[0], target_place_xy[1], max(target_place_z, 80.5), smooth_rx, smooth_ry, 81.05], dtype=np.float32), 0.0),
+            ]
+            for ph_idx, ref_idx, wp_pose, grip_cmd in smooth_waypoints:
+                obs_frame = _grab_obs()
+                curr_pose = robot.get_tcp_pose()
+                ref_idx = min(ref_idx, total_demo_frames - 1)
+                future_ref = all_demo_imgs[ref_idx]
+                action_7d, _, dist, _, _ = runner.step(
+                    current_obs_rgb=obs_frame,
+                    current_robot_pose=curr_pose,
+                    ref_curr_rgb=all_demo_imgs[max(0, ref_idx - 10)],
+                    ref_target_rgb=future_ref,
+                    retarget_goal=(not args.no_retarget if args.model in ["dino_wm", "jepa_wm", "vjepa2_ac"] else False),
+                )
+                wm_pred_err = getattr(runner, "last_prediction_error", None)
+                retarget_info = getattr(runner, "last_retarget_info", {})
+                logger.info(f"🚀 [SMOOTH Phase {ph_idx}/5: {phase_names[ph_idx]}] L1={dist:.4f}" + (f" | PredErr={wm_pred_err:.4f}" if wm_pred_err is not None else ""))
+                if wp_pose is not None:
+                    robot._move_linear(wp_pose, speed=speed, timeout_sec=15.0)
+                if grip_cmd is not None:
+                    robot.set_gripper(grip_cmd)
+                    time.sleep(1.0)
+                new_pose = robot.get_tcp_pose()
+                if visualizer is not None:
+                    visualizer.render(
+                        current_obs_rgb=obs_frame,
+                        reference_goal_rgb=future_ref,
+                        action_7d=action_7d,
+                        latent_l1_dist=dist,
+                        l1_threshold=l1_threshold,
+                        current_tcp_pose=new_pose,
+                        step_idx=ph_idx,
+                        prediction_error=wm_pred_err,
+                        retarget_info=retarget_info,
+                    )
+                rollout_telemetry.append({
+                    "step": ph_idx,
+                    "phase": ph_idx,
+                    "latent_l1_dist": float(dist),
+                    "wm_pred_error": float(wm_pred_err) if wm_pred_err is not None else None,
+                    "tcp_pose": [float(x) for x in new_pose],
+                    "action_7d": [float(x) for x in action_7d],
+                })
+                if args.save_dataset:
+                    ep_frames.append(obs_frame.copy())
+                    ep_states.append(np.asarray(curr_pose, dtype=np.float32))
+                    ep_actions.append(np.asarray(action_7d, dtype=np.float32))
+            logger.info("🎉 [SMOOTH] All 5 Pick-and-Place phases completed smoothly!")
+        else:
+          for step in range(args.max_steps):
             phase_label = phase_names.get(current_phase, "COMPLETED")
             logger.info(f"\n" + "=" * 55)
             logger.info(f"Policy Step {step + 1}/{args.max_steps} | Phase {current_phase}/5: {phase_label}")
@@ -387,9 +478,13 @@ def main():
                         err_y = float(grounded_target_xy[1] - current_pose[1])
                         action_7d[0] = float(np.clip(err_x * 0.001, -0.015, 0.015))
                         action_7d[1] = float(np.clip(err_y * 0.001, -0.015, 0.015))
-                    # Ensure steady vertical descent (25-30 mm/step downward)
+                    # Ensure steady vertical descent (25-30 mm/step downward), keep gripper OPEN, and lock wrist Rz
                     if action_7d[2] > -0.015:
                         action_7d[2] = -0.028
+                    action_7d[3] = 0.0
+                    action_7d[4] = 0.0
+                    action_7d[5] = 0.0
+                    action_7d[6] = 0.0
 
                 # In Phase 2 (GRASP), force gripper closed and hold arm steady
                 elif current_phase == 2:
@@ -418,13 +513,12 @@ def main():
                     else:
                         action_7d[2] = 0.0
 
-                # In Phase 5 (RELEASE), lower to place position and open gripper
+                # In Phase 5 (RELEASE), keep gripper CLOSED while descending and open only at place height
                 elif current_phase == 5:
                     action_7d[0] = 0.0
                     action_7d[1] = 0.0
                     action_7d[2] = -0.025
-                    if current_pose[2] <= target_place_z + 4.0 or phase_step_count >= 3:
-                        action_7d[6] = 0.0
+                    action_7d[6] = 0.0 if current_pose[2] <= target_place_z + 4.0 else 1.0
             else:
                 # 🧠 Pure World Model Mode:
                 # Raw CEM action_7d from the world model drives (dX, dY, dZ, dRx, dRy, dRz, gripper)

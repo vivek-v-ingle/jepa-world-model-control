@@ -38,19 +38,18 @@ _U_AXIS_XY = (-0.7086, 0.7056)   # +u direction in FR10 (X, Y)
 _V_AXIS_XY = (0.7056, 0.7086)    # +v direction in FR10 (X, Y) (downward toward robot base)
 
 
-def detect_screwdriver(
+def _detect_object_with_orientation(
     image_rgb: np.ndarray,
-    table_roi: Tuple[int, int, int, int] = (440, 125, 930, 400),
-) -> Optional[Tuple[float, float, float, float]]:
+    table_roi: Tuple[int, int, int, int] = (340, 115, 1080, 415),
+    xyz_map: Optional[np.ndarray] = None,
+    T_base_cam: Optional[np.ndarray] = None,
+) -> Optional[Tuple[float, float, float, float, float, float]]:
     """
-    Detect the target object (silver bottle or colored tool) on the matte black tabletop cloth.
-    
-    Args:
-        image_rgb: [H=720, W=1280, 3] RGB image from ZED camera.
-        table_roi: (min_x, min_y, max_x, max_y) bounding box of the black cloth region.
-        
+    Detect the target object on the matte black tabletop cloth along with its major-axis
+    image angle (degrees) and aspect ratio.
+
     Returns:
-        (center_u, center_v, width, height) in image pixel coordinates, or None if not found.
+        (center_u, center_v, width, height, img_angle_deg, aspect_ratio) or None.
     """
     if image_rgb is None or image_rgb.size == 0:
         return None
@@ -78,6 +77,16 @@ def detect_screwdriver(
     cleaned = cv2.morphologyEx(candidate_mask, cv2.MORPH_OPEN, kernel)
     cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel)
 
+    # Mask to the actual black-cloth trapezoid in the 1280x720 overhead ZED view
+    # (wider at top y=120: x=340..1075, narrower at bottom y=415: x=445..935)
+    cloth_poly = np.array(
+        [[340 - min_x, 120 - min_y], [1075 - min_x, 120 - min_y], [935 - min_x, 415 - min_y], [445 - min_x, 415 - min_y]],
+        dtype=np.int32,
+    )
+    poly_mask = np.zeros_like(cleaned)
+    cv2.fillPoly(poly_mask, [cloth_poly], 1)
+    cleaned = cleaned & poly_mask
+
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(cleaned)
 
     best_candidate = None
@@ -90,16 +99,69 @@ def detect_screwdriver(
         ch = stats[i, cv2.CC_STAT_HEIGHT]
 
         if 200 < area < 8000 and area > best_area:
-            best_area = area
+            ys, xs = np.where(labels == i)
+            pts = np.column_stack((xs, ys)).astype(np.float32)
+            _, (rw, rh), rect_angle = cv2.minAreaRect(pts)
+            short_side = max(1.0, float(min(rw, rh)))
+            long_side = float(max(rw, rh))
+            aspect = long_side / short_side
+            img_angle_deg = float(rect_angle if rw >= rh else rect_angle + 90.0)
+
             local_cx, local_cy = centroids[i]
+            cand_u = float(local_cx + min_x)
+            cand_v = float(local_cy + min_y)
+
+            # For standing bottles (compact footprint), lock onto the nearest 20% depth pixels
+            # (the top cap) to eliminate perspective parallax at far table corners.
+            if xyz_map is not None and aspect <= 1.6:
+                u_arr = xs + min_x
+                v_arr = ys + min_y
+                z_vals = xyz_map[v_arr, u_arr, 2]
+                valid_z = np.isfinite(z_vals) & (z_vals > 50.0) & (z_vals < 2000.0)
+                if int(valid_z.sum()) >= 15:
+                    z_cut = np.percentile(z_vals[valid_z], 20)
+                    top_mask = valid_z & (z_vals <= z_cut)
+                    if int(top_mask.sum()) >= 5:
+                        cand_u = float(np.median(u_arr[top_mask]))
+                        cand_v = float(np.median(v_arr[top_mask]))
+
+            if xyz_map is not None and T_base_cam is not None:
+                pt_cam = _sample_xyz_median(xyz_map, cand_u, cand_v, radius=5, prefer_nearest=True)
+                if pt_cam is not None:
+                    pt_base = (T_base_cam @ np.append(pt_cam, 1.0))[:3]
+                    if pt_cam[2] > 2000.0 or pt_base[2] < -50.0 or pt_base[2] > 300.0:
+                        continue
+            best_area = area
             best_candidate = (
-                float(local_cx + min_x),
-                float(local_cy + min_y),
+                cand_u,
+                cand_v,
                 float(cw),
                 float(ch),
+                img_angle_deg,
+                aspect,
             )
 
     return best_candidate
+
+
+def detect_screwdriver(
+    image_rgb: np.ndarray,
+    table_roi: Tuple[int, int, int, int] = (340, 115, 1080, 415),
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Detect the target object (silver bottle or colored tool) on the matte black tabletop cloth.
+    
+    Args:
+        image_rgb: [H=720, W=1280, 3] RGB image from ZED camera.
+        table_roi: (min_x, min_y, max_x, max_y) bounding box of the black cloth region.
+        
+    Returns:
+        (center_u, center_v, width, height) in image pixel coordinates, or None if not found.
+    """
+    det = _detect_object_with_orientation(image_rgb, table_roi=table_roi)
+    if det is None:
+        return None
+    return det[:4]
 
 
 _EXTRINSICS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "zed_extrinsics.yaml"
@@ -147,6 +209,28 @@ def _load_extrinsics_matrix() -> Optional[np.ndarray]:
     return None
 
 
+def _compute_aligned_rz(
+    img_angle_deg: float,
+    aspect: float,
+    T_base_cam: Optional[np.ndarray] = None,
+) -> float:
+    """Compute flange Rz (deg) aligned perpendicular to an elongated object's major axis."""
+    if aspect <= 1.5:
+        return float(LIVE_RZ0)
+    rad = np.radians(img_angle_deg)
+    du, dv = float(np.cos(rad)), float(np.sin(rad))
+    if T_base_cam is not None:
+        d_base = T_base_cam[:2, 0] * du + T_base_cam[:2, 1] * dv
+        dx, dy = float(d_base[0]), float(d_base[1])
+    else:
+        dx = du * _U_AXIS_XY[0] + dv * _V_AXIS_XY[0]
+        dy = du * _U_AXIS_XY[1] + dv * _V_AXIS_XY[1]
+    theta_base = float(np.degrees(np.arctan2(dy, dx)))
+    theta_perp = theta_base + 90.0
+    # Wrap within +/-90 deg of LIVE_RZ0 (2-finger gripper is 180-deg symmetric)
+    return float(LIVE_RZ0 + ((theta_perp - LIVE_RZ0 + 90.0) % 180.0 - 90.0))
+
+
 def compute_grounded_pick_pose(
     image_rgb: np.ndarray,
     nominal_x: float = NOMINAL_ROBOT_X0,
@@ -159,28 +243,47 @@ def compute_grounded_pick_pose(
     Uses ZED 3D point cloud + config/zed_extrinsics.yaml when available, falling back
     to the 2D overhead pixel-to-base mapping otherwise.
     """
-    det = detect_screwdriver(image_rgb)
+    T_base_cam = _load_extrinsics_matrix()
+    det = _detect_object_with_orientation(image_rgb, xyz_map=xyz_map, T_base_cam=T_base_cam)
     
     if det is None:
         logger.warning("[GROUNDING] Target object not visually segmented. Using nominal pick pose.")
         return np.array([nominal_x, nominal_y, z_height, -178.83, -3.37, LIVE_RZ0], dtype=np.float32), None
 
-    cu, cv, cw, ch = det
-    logger.info(f"[GROUNDING] Target object detected at U={cu:.1f}, V={cv:.1f} (size={cw:.0f}x{ch:.0f} px)")
+    cu, cv, cw, ch, img_angle_deg, aspect = det
+    grounded_rz = _compute_aligned_rz(img_angle_deg, aspect, T_base_cam=T_base_cam)
+    logger.info(
+        f"[GROUNDING] Target object detected at U={cu:.1f}, V={cv:.1f} "
+        f"(size={cw:.0f}x{ch:.0f} px, aspect={aspect:.2f}, img_angle={img_angle_deg:.1f}° -> Rz={grounded_rz:.1f}°)"
+    )
 
     # Prefer true 3D ZED stereo grounding when calibrated extrinsics exist
-    T_base_cam = _load_extrinsics_matrix()
     if xyz_map is not None and T_base_cam is not None:
         pt_cam = _sample_xyz_median(xyz_map, cu, cv, radius=5, prefer_nearest=True)
         if pt_cam is not None:
+            # For standing bottles off-center from the overhead camera, nearest-depth pixels
+            # bias toward the camera-facing rim of the cap; compensate radially outward.
+            if aspect <= 1.6:
+                r_cam = float(np.hypot(pt_cam[0], pt_cam[1]))
+                if r_cam > 60.0:
+                    outward_mm = min(24.0, 20.0 * (r_cam / 250.0))
+                    pt_cam = pt_cam.copy()
+                    pt_cam[0] += outward_mm * (pt_cam[0] / r_cam)
+                    pt_cam[1] += outward_mm * (pt_cam[1] / r_cam)
             pt_base = (T_base_cam @ np.append(pt_cam, 1.0))[:3]
-            gx = float(np.clip(pt_base[0], -1000.0, -200.0))
-            gy = float(np.clip(pt_base[1], -1000.0, -150.0))
+            if pt_cam[2] > 2000.0 or pt_base[2] < -100.0 or pt_base[2] > 300.0:
+                logger.warning(
+                    f"[GROUNDING 3D] Rejecting off-table detection at U={cu:.1f}, V={cv:.1f}: "
+                    f"Z_cam={pt_cam[2]:.1f}mm, Base_Z={pt_base[2]:.1f}mm (floor/wall). Using nominal pose."
+                )
+                return np.array([nominal_x, nominal_y, z_height, -178.83, -3.37, LIVE_RZ0], dtype=np.float32), None
+            gx = float(np.clip(pt_base[0], -1380.0, 80.0))
+            gy = float(np.clip(pt_base[1], -1320.0, 180.0))
             logger.info(
                 f"[GROUNDING 3D] ZED XYZ_cam=({pt_cam[0]:.1f}, {pt_cam[1]:.1f}, {pt_cam[2]:.1f})mm -> "
-                f"Base=({gx:.1f}, {gy:.1f}, {pt_base[2]:.1f})mm"
+                f"Base=({gx:.1f}, {gy:.1f}, {pt_base[2]:.1f})mm, Rz={grounded_rz:.1f}°"
             )
-            pose = np.array([gx, gy, z_height, -178.83, -3.37, LIVE_RZ0], dtype=np.float32)
+            pose = np.array([gx, gy, z_height, -178.83, -3.37, grounded_rz], dtype=np.float32)
             return pose, (cu, cv)
         logger.warning("[GROUNDING 3D] Invalid/NaN ZED depth at target pixel; falling back to 2D mapping.")
 
@@ -193,11 +296,10 @@ def compute_grounded_pick_pose(
 
     grounded_x = float(LIVE_ROBOT_X0 + delta_x)
     grounded_y = float(LIVE_ROBOT_Y0 + delta_y)
-    grounded_rz = float(LIVE_RZ0)
 
     # Safe physical bounds within reachable tabletop envelope
-    grounded_x = float(np.clip(grounded_x, -1000.0, -200.0))
-    grounded_y = float(np.clip(grounded_y, -1000.0, -150.0))
+    grounded_x = float(np.clip(grounded_x, -1380.0, 80.0))
+    grounded_y = float(np.clip(grounded_y, -1320.0, 180.0))
 
     logger.info(
         f"[GROUNDING] Visual offset from anchor: dU={du:.1f}px, dV={dv:.1f}px -> "
